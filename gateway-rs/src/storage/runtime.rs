@@ -246,6 +246,9 @@ impl SharedStorage {
             ("ai_guardrails", doc! {"guardrail_id": 1}, true),
             ("ai_prompt_logs", doc! {"log_id": 1}, true),
             ("ai_prompt_logs", doc! {"expires_at": 1}, false),
+            ("mcp_tool_logs", doc! {"log_id": 1}, true),
+            ("mcp_tool_logs", doc! {"expires_at": 1}, false),
+            ("mcp_tool_logs", doc! {"api": 1, "at": 1}, false),
             ("ai_usage_daily", doc! {"day": 1}, false),
             ("ai_usage_daily", doc! {"username": 1, "day": 1}, false),
             ("ai_usage_daily", doc! {"groups": 1, "day": 1}, false),
@@ -1235,24 +1238,34 @@ impl SharedStorage {
     /// Deletes prompt logs whose `expires_at` (unix seconds) has passed. Runs
     /// in both modes alongside the revocation purge (retention, C8).
     pub async fn purge_expired_prompt_logs(&self, now_seconds: u64) -> Result<u64, StorageError> {
+        // MCP tool-call logs (step 8) share the prompt-log retention.
+        const COLLECTIONS: [&str; 2] = ["ai_prompt_logs", "mcp_tool_logs"];
         if let Some(memory) = &self.memory {
             let mut collections = memory.collections.write().await;
-            let records = collections.entry("ai_prompt_logs".to_owned()).or_default();
-            let before = records.len();
-            records.retain(|record| {
-                record
-                    .get("expires_at")
-                    .and_then(Value::as_u64)
-                    .is_none_or(|expires_at| expires_at > now_seconds)
-            });
-            return Ok((before - records.len()) as u64);
+            let mut removed = 0;
+            for name in COLLECTIONS {
+                let records = collections.entry(name.to_owned()).or_default();
+                let before = records.len();
+                records.retain(|record| {
+                    record
+                        .get("expires_at")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|expires_at| expires_at > now_seconds)
+                });
+                removed += (before - records.len()) as u64;
+            }
+            return Ok(removed);
         }
-        let result = self
-            .mongo()?
-            .collection::<Document>("ai_prompt_logs")
-            .delete_many(doc! { "expires_at": { "$lte": now_seconds as i64 } })
-            .await?;
-        Ok(result.deleted_count)
+        let mut removed = 0;
+        for name in COLLECTIONS {
+            removed += self
+                .mongo()?
+                .collection::<Document>(name)
+                .delete_many(doc! { "expires_at": { "$lte": now_seconds as i64 } })
+                .await?
+                .deleted_count;
+        }
+        Ok(removed)
     }
 
     pub async fn purge_expired_revocations(&self, now_seconds: u64) -> Result<u64, StorageError> {

@@ -1,0 +1,7 @@
+services:
+  mcp-demo:
+    build: .
+    environment:
+      DOORMAN_MCP_DEMO_TOKEN: "${DOORMAN_MCP_DEMO_TOKEN:-doorman-mcp-demo-only}"
+    ports:
+      - "127.0.0.1:${DOORMAN_MCP_DEMO_PORT:-8098}:8000"

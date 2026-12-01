@@ -4878,6 +4878,108 @@ async fn unified_settings_validate_and_resolve_is_routed() {
 }
 
 #[tokio::test]
+async fn mcp_status_endpoint_and_server_validation() {
+    let (app, storage) = platform_app().await;
+    let admin = login(&app, "admin@doorman.dev", fixture_password()).await;
+    let response = request(
+        &app,
+        Method::GET,
+        "/platform/ai/mcp/status",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    let oauth = &status["response"]["oauth"];
+    let oauth = if oauth.is_null() {
+        &status["oauth"]
+    } else {
+        oauth
+    };
+    assert_eq!(oauth["enabled"], json!(false), "{status}");
+    assert_eq!(oauth["reason"], json!("DOORMAN_PUBLIC_URL is not set"));
+    let response = request(&app, Method::GET, "/platform/ai/mcp/status", None, None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let server = |extra: Value| {
+        let mut api = json!({
+            "api_name": "tools",
+            "api_version": "v1",
+            "api_description": "MCP server",
+            "api_allowed_roles": ["admin"],
+            "api_allowed_groups": ["ALL"],
+            "api_servers": ["https://mcp.example.com/mcp"],
+            "api_type": "MCP",
+            "active": true
+        });
+        api.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        api
+    };
+    let bad = server(json!({
+        "api_servers": ["ftp://mcp.example.com"],
+        "api_mcp_config": {"upstream_auth": {"authorization_header": "Authorization"}}
+    }));
+    let response = request(&app, Method::POST, "/platform/api", Some(&admin), Some(bad)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(response).await.to_string();
+    assert!(
+        body.contains("api_servers") && body.contains("upstream_auth"),
+        "{body}"
+    );
+    let good = server(json!({
+        "api_mcp_config": {"allowed_tools": ["search_*"], "require_subscription": false}
+    }));
+    let response = request(
+        &app,
+        Method::POST,
+        "/platform/api",
+        Some(&admin),
+        Some(good),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    for (id, tool, status) in [("l1", "search", "ok"), ("l2", "drop", "denied")] {
+        storage
+            .insert_one(
+                "mcp_tool_logs",
+                json!({"log_id": id, "at": "2026-11-26T10:00:00Z",
+                    "username": "alice", "api": "tools/v1", "tool": tool, "status": status,
+                    "arguments_enc": "enc:secret", "expires_at": 9_999_999_999_u64}),
+            )
+            .await
+            .unwrap();
+    }
+    let response = request(
+        &app,
+        Method::GET,
+        "/platform/ai/mcp/tool-calls?status=denied",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = json_body(response).await.to_string();
+    assert!(
+        text.contains("\"drop\"") && !text.contains("\"search\""),
+        "{text}"
+    );
+    assert!(!text.contains("enc:secret"), "{text}");
+    let response = request(
+        &app,
+        Method::GET,
+        "/platform/ai/mcp/tool-calls/l1",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn ai_telemetry_status_endpoint() {
     let (app, _storage) = platform_app().await;
     let admin = login(&app, "admin@doorman.dev", fixture_password()).await;

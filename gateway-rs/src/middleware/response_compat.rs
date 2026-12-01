@@ -32,6 +32,7 @@ pub async fn response_compat(
             | "/platform/openapi.json"
     ) || path.starts_with("/api/soap/")
         || path.starts_with("/api/ai/")
+        || path.starts_with("/api/mcp/")
     {
         return response;
     }

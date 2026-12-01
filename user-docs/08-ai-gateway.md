@@ -843,6 +843,153 @@ destination, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or
 path for HTTP. Supply receiver authentication in `OTEL_EXPORTER_OTLP_HEADERS`.
 Set `OTEL_SDK_DISABLED=true` to turn export off.
 
+## MCP gateway
+
+Register a remote Model Context Protocol (MCP) server in Doorman to manage
+which tools employees can discover and call. MCP tool access uses the
+server's normal Doorman group and subscription rules. Clients connect to
+`/api/mcp/{name}/{version}` over Streamable HTTP.
+
+### Register a server
+
+1. Open **AI Gateway → Tools → Add MCP server**. Enter a name, version, and
+   the complete HTTP or HTTPS upstream MCP endpoint.
+2. Enter the groups that can use the server. Use `ALL` for company-wide access.
+   Leave **Require a subscription** selected if users also need subscriptions.
+3. Set the default tool patterns. A literal name allows one tool. `search_*`
+   allows names beginning with `search_` and `*` allows every tool. Clear the
+   list to deny all tools. Add ordered group rules to give particular groups
+   different patterns. The first matching rule supplies that user's tool
+   list. You can also turn off access to MCP resources and prompts.
+4. Configure upstream header names if the remote server needs credentials.
+   Keep credential values in the MCP client.
+
+Doorman filters `tools/list` to the caller's allowed tools and checks the
+same policy on `tools/call`. A denied tool call returns JSON-RPC error
+`-32602` and does not reach the upstream server.
+
+Choose **Preview tools** on a saved server to inspect its current tools and
+the default and group policies. Supply any required upstream credentials in
+the preview form. Doorman uses those values for that preview without adding
+them to the server configuration.
+
+Use an account with **Manage APIs** to register or edit servers. **Manage AI**
+also lets you read the browser sign-in status, which is available from
+`GET /platform/ai/mcp/status`.
+
+### Authenticate the client and the upstream separately
+
+| HTTP header | What to send |
+| --- | --- |
+| `Authorization` | The employee's personal Doorman key as `Bearer dk_…`, or the bearer received through Doorman OAuth. Doorman consumes this credential at the gateway. |
+| `X-Upstream-Authorization` | The upstream server's own credential, for example `Bearer <upstream-token>`. Doorman forwards it as `Authorization` by default. Use the mapped name configured for the server. |
+| Other approved headers | Send the exact names registered under **Other forwarded header names**. Doorman forwards their values unchanged. |
+
+Doorman stores the header names in configuration. Clients supply the
+upstream credential on each request. Leave the mapped header blank when the
+upstream accepts requests without an authorization header.
+
+### Connect a client
+
+Use your Doorman gateway URL and the server's name and version. These examples
+use `https://gateway.example.com/api/mcp/company-tools/v1`.
+
+Open **AI Gateway → My AI → Tools** for a copyable Claude Code command.
+After you approve an app through browser sign-in, you can revoke it from
+**My AI → Connected apps**. Revocation ends that app's OAuth access to the
+server. Any personal Doorman keys are managed separately on **Access**.
+
+**Claude Code with a personal key.** Set `DOORMAN_MCP_KEY` and, for an upstream
+that requires a separate bearer, `UPSTREAM_MCP_TOKEN` in your shell. Omit the
+second header for an upstream that requires no credential.
+
+```sh
+claude mcp add-json company-tools \
+  '{"type":"http","url":"https://gateway.example.com/api/mcp/company-tools/v1","headers":{"Authorization":"Bearer ${DOORMAN_MCP_KEY}","X-Upstream-Authorization":"Bearer ${UPSTREAM_MCP_TOKEN}"}}'
+```
+
+The single quotes preserve the variable references for Claude Code to resolve.
+
+**Claude Code with browser sign-in.** When the Tools page shows OAuth enabled,
+add the URL with no configured `Authorization` header. Then run
+`claude mcp login company-tools` or choose the server in `/mcp`. Sign in with
+your Doorman account and approve access. For a server that requires an
+upstream token, set only the mapped upstream header in the client.
+[Claude Code MCP setup](https://code.claude.com/docs/en/mcp)
+
+**Cursor.** In `.cursor/mcp.json`, add a remote server under `mcpServers`.
+For browser sign-in, omit the configured `Authorization` header and follow
+Cursor's sign-in prompt. This example uses personal-key mode. Add the mapped
+upstream header under `headers` if the server requires it.
+
+```json
+{
+  "mcpServers": {
+    "company-tools": {
+      "url": "https://gateway.example.com/api/mcp/company-tools/v1",
+      "headers": { "Authorization": "Bearer ${env:DOORMAN_MCP_KEY}" }
+    }
+  }
+}
+```
+
+[Cursor MCP setup](https://cursor.com/docs/mcp)
+
+**VS Code editor.** In `.vscode/mcp.json`, register an entry under `servers`
+with `type: "http"` and the Doorman URL. Use its OAuth prompt or configure
+`headers.Authorization` as `Bearer ${input:doorman-mcp-key}`, with a
+password input named `doorman-mcp-key`. Add the upstream header to `headers`
+when required. These fields apply to editor-managed MCP servers.
+[VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+
+**ChatGPT custom MCP apps.** Use a publicly reachable HTTPS Doorman endpoint
+with OAuth enabled and an upstream that accepts requests without a second
+client credential. The hosted connector's documented OAuth flow supplies
+the Doorman bearer. [ChatGPT custom MCP setup](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+
+### Configure browser sign-in
+
+Set `DOORMAN_PUBLIC_URL` to the public gateway base URL to enable the MCP OAuth
+authorization server. Set `DOORMAN_CONSOLE_URL` if the Doorman web console is
+served separately. Employees sign in to that console to approve an MCP client.
+The gateway binds the resulting access to the registered MCP endpoint.
+When the public URL is unset, use personal Doorman keys.
+
+### Review tool calls
+
+Open **AI Gateway → Usage → Tool calls** with **View logs** permission. Choose
+a period or filter by server, tool, user, or status. The totals cover matching
+retained calls. **Counts by tool** shows calls, policy denials, and errors for
+each server and tool.
+
+Metadata logging records who called a tool, its outcome, and the duration.
+Full logging can retain redacted, encrypted arguments and results when field
+encryption is configured. For a call with retained content, choose **Show
+content**. Tool logs use the AI logging and retention settings. A server
+can lower the configured global log level.
+
+### Try the local demo
+
+Start the SDK fixture from the repository root.
+
+```sh
+docker compose -f docker/mcp-demo/compose.yaml up -d --build
+```
+
+Register `demo-mcp/v1` using `docker/mcp-demo/seed.json`
+as the body for the authenticated `POST /platform/api` management request, or
+enter the same settings on the Tools page. The seed points a native gateway at
+`http://127.0.0.1:8098/mcp`. If you run the gateway in a container, use a demo
+address reachable from that container. Set your client's upstream bearer to
+`doorman-mcp-demo-only`, the Compose fixture's default. The demo exposes
+`echo`, `add`, and `demo_status`. The seed's policy denies
+`delete_everything`, a simulation that only returns a message.
+
+Connect your client to `/api/mcp/demo-mcp/v1` through Doorman and call
+`add`. The upstream bearer travels in the mapped header, and the Doorman
+credential authenticates the employee. When you finish, stop the local stack
+with `docker compose -f docker/mcp-demo/compose.yaml down`.
+
 ## Guardrails and prompt privacy
 
 In **AI Gateway → Policies → Guardrails**, configure built-in email, US SSN, credit-card,

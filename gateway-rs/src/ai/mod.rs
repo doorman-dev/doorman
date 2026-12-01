@@ -11,6 +11,7 @@ pub mod failover;
 pub mod gcp_auth;
 pub mod guardrails;
 pub mod keys;
+pub mod mcp;
 pub mod pricing;
 pub mod providers;
 pub mod sigv4;
