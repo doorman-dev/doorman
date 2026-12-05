@@ -12,7 +12,7 @@
 
 use axum::{
     Form, Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     response::{IntoResponse, Redirect, Response},
 };
 use base64::Engine;
@@ -39,6 +39,7 @@ pub const REQUEST_TTL_SECONDS: u64 = 600;
 pub const CODE_TTL_SECONDS: u64 = 300;
 pub const SCOPE: &str = "mcp";
 const MAX_REDIRECT_URIS: usize = 10;
+pub(crate) const MAX_REGISTRATION_BODY_BYTES: usize = 64 * 1024;
 
 pub(crate) fn now() -> u64 {
     time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64
@@ -242,30 +243,49 @@ pub fn redirect_uri_allowed(uri: &str) -> bool {
     }
 }
 
-pub async fn register(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+// An untagged struct variant requires a JSON object and ignores extension metadata.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RegistrationRequest {
+    Metadata {
+        client_name: Option<String>,
+        #[serde(default)]
+        redirect_uris: Vec<String>,
+        token_endpoint_auth_method: Option<String>,
+    },
+}
+
+pub(crate) async fn register(
+    State(state): State<AppState>,
+    request: Result<Json<RegistrationRequest>, JsonRejection>,
+) -> Response {
     if config().issuer().is_none() {
         return not_enabled();
     }
     let Some(storage) = state.storage.as_deref() else {
         return unavailable("Gateway state store unavailable");
     };
-    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_client_metadata",
-            "Body must be a JSON object",
-        );
+    let (client_name, redirect_uris, token_endpoint_auth_method) = match request {
+        Ok(Json(RegistrationRequest::Metadata {
+            client_name,
+            redirect_uris,
+            token_endpoint_auth_method,
+        })) => (client_name, redirect_uris, token_endpoint_auth_method),
+        Err(rejection) => {
+            let (status, description) = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Registration metadata exceeds 64 KiB",
+                )
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Body must be a JSON object with valid client metadata",
+                )
+            };
+            return oauth_error(status, "invalid_client_metadata", description);
+        }
     };
-    let redirect_uris: Vec<String> = request
-        .get("redirect_uris")
-        .and_then(Value::as_array)
-        .map(|uris| {
-            uris.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
     if redirect_uris.is_empty() || redirect_uris.len() > MAX_REDIRECT_URIS {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -280,20 +300,15 @@ pub async fn register(State(state): State<AppState>, body: axum::body::Bytes) ->
             &format!("Redirect URI not allowed: {bad}"),
         );
     }
-    if let Some(method) = request
-        .get("token_endpoint_auth_method")
-        .and_then(Value::as_str)
-        && method != "none"
-    {
+    if token_endpoint_auth_method.is_some_and(|method| method != "none") {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
             "Only public clients (token_endpoint_auth_method \"none\") are supported",
         );
     }
-    let client_name: String = request
-        .get("client_name")
-        .and_then(Value::as_str)
+    let client_name: String = client_name
+        .as_deref()
         .unwrap_or("MCP client")
         .chars()
         .filter(|c| !c.is_control())
