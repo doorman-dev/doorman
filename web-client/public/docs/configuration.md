@@ -45,6 +45,36 @@
 | `TOKEN_ENCRYPTION_KEY` | - | Encrypt API keys at rest (recommended) |
 | `HTTPS_ONLY` | `false` | **Required in production.** Enforces HTTPS, secure cookies, CSRF |
 
+## Single Sign-On and SCIM
+
+Set these on the gateway before startup. For provider setup and a local walkthrough, see the [SSO guide](sso.md).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DOORMAN_PUBLIC_URL` | unset | Required for console OIDC, SAML, and SCIM. Use the public base URL that serves those routes. Use HTTPS outside local loopback testing. |
+| `DOORMAN_CONSOLE_URL` | Public URL | Base URL of the console that receives users after sign-in. |
+| `SSO_OIDC_ISSUER` | unset | Exact OIDC issuer, including any tenant or realm path. Enables OIDC sign-in. |
+| `SSO_OIDC_CLIENT_ID` | unset | Required when OIDC is enabled. |
+| `SSO_OIDC_CLIENT_SECRET` | unset | Secret for a confidential OIDC client. A public client uses PKCE without a secret. |
+| `SSO_OIDC_SCOPES` | `openid email profile` | Space-separated scopes. Include `openid`. |
+| `SSO_OIDC_GROUPS_CLAIM` | `groups` | Literal ID token claim name. Accepts a string or string array. |
+| `SSO_OIDC_DISPLAY_NAME` | `SSO` | Sign-in button label. |
+| `SSO_SAML_IDP_METADATA_URL` | unset | URL of trusted IdP metadata. Set this or the file to enable SAML. |
+| `SSO_SAML_IDP_METADATA_FILE` | unset | Path to trusted IdP metadata mounted on the gateway. Mutually exclusive with the URL. |
+| `SSO_SAML_SP_ENTITY_ID` | `{public URL}/sso/saml/metadata` | Doorman's SAML service-provider entity ID. |
+| `SSO_SAML_EMAIL_ATTRIBUTE` | NameID | SAML attribute holding the email address. Set an explicit attribute when NameID is an opaque persistent identifier. |
+| `SSO_SAML_GROUPS_ATTRIBUTE` | `groups` | SAML attribute holding IdP groups. |
+| `SSO_SAML_DISPLAY_NAME` | `SAML` | Sign-in button label. |
+| `SSO_GROUP_MAP` | `{}` | JSON object mapping IdP group names to Doorman group arrays. SCIM uses the pushed group's display name. |
+| `SSO_ROLE_MAP` | `[]` | Ordered JSON array of `{"idp_group":"name","role":"role"}` objects. The first matching rule wins. |
+| `SSO_DEFAULT_ROLE` | `user` | Role for newly provisioned users without a matching role rule. Use a non-administrative role. |
+| `SSO_JIT` | `true` | Create an account on the first eligible SSO sign-in. |
+| `SSO_LINK_BY_EMAIL` | `false` | Opt into verified email linking for eligible existing users. Privileged and recovery accounts are excluded. |
+| `SSO_REQUIRED` | `false` | Require SSO for console sign-in. Requires OIDC or SAML to be configured. |
+| `SSO_BREAKGLASS_USERS` | unset | Comma-separated Doorman usernames allowed to use password sign-in when SSO is required. |
+| `SCIM_TOKEN` | unset | Bearer token of at least 32 characters. Enables `/scim/v2`. |
+| `JWT_OIDC_ISSUERS` | `[]` | JSON array of external API JWT issuers. Each entry has `issuer`, required `audiences`, optional `jwks_uri`, `algorithms` (default `["RS256"]`), `username_claim` (default `sub`), and optional `groups_claim`. API permissions use the active local user. |
+
 ## CORS
 
 | Variable | Default | Description |

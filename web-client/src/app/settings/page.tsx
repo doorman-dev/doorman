@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
+import Link from 'next/link'
 import Layout from '@/components/Layout'
 import { SERVER_URL } from '@/utils/config'
 import { getJson, putJson } from '@/utils/api'
@@ -22,7 +23,8 @@ const SettingsPage = () => {
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
-  const { refreshAuth } = useAuth()
+  const [scimManaged, setScimManaged] = useState(false)
+  const { refreshAuth, canAccessPage } = useAuth()
   const toast = useToast()
   const [settings, setSettings] = useState<UserSettings>({
     username: '',
@@ -43,6 +45,7 @@ const SettingsPage = () => {
       setLoading(true)
       setError(null)
       const data = await getJson<any>(`${SERVER_URL}/platform/user/me`)
+      setScimManaged(data.managed_by === 'scim')
       setSettings(prev => ({
         ...prev,
         username: data.username,
@@ -79,10 +82,10 @@ const SettingsPage = () => {
       let didChange = false
 
       const profileUpdates: any = {}
-      if (settings.username && settings.username !== settings.originalUsername) {
+      if (!scimManaged && settings.username && settings.username !== settings.originalUsername) {
         profileUpdates.username = settings.username
       }
-      if (settings.email && settings.email !== settings.originalEmail) {
+      if (!scimManaged && settings.email && settings.email !== settings.originalEmail) {
         profileUpdates.email = settings.email
       }
       if (Object.keys(profileUpdates).length > 0) {
@@ -139,7 +142,8 @@ const SettingsPage = () => {
               Manage your account settings and preferences
             </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            {canAccessPage('manage_security') && <Link href="/settings/sso" className="btn btn-secondary">SSO settings</Link>}
             <button
               type="button"
               className="btn btn-secondary"
@@ -205,6 +209,7 @@ const SettingsPage = () => {
             <form onSubmit={handleSubmit} className="p-6 space-y-6">
               <div className="space-y-4">
                 <h4 className="text-lg font-medium text-gray-900 dark:text-white">Profile Information</h4>
+                {scimManaged && <p className="text-sm text-gray-600 dark:text-gray-400">Your identity provider manages your username and email.</p>}
 
                 <div>
                   <label htmlFor="username" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
@@ -218,7 +223,7 @@ const SettingsPage = () => {
                     onChange={handleInputChange}
                     className="input"
                     placeholder="Enter your username"
-                    disabled={loading}
+                    disabled={loading || scimManaged}
                   />
                 </div>
 
@@ -234,7 +239,7 @@ const SettingsPage = () => {
                     onChange={handleInputChange}
                     className="input"
                     placeholder="Enter your email address"
-                    disabled={loading}
+                    disabled={loading || scimManaged}
                   />
                 </div>
               </div>

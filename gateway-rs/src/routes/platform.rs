@@ -459,6 +459,13 @@ pub async fn platform_dispatch(
         }
         return register(&state, payload, &request_id).await;
     }
+    if path == "/sso/status" && method == Method::GET {
+        return success(
+            StatusCode::OK,
+            crate::sso::status(crate::sso::config()),
+            &request_id,
+        );
+    }
     if path == "/monitor/liveness" && method == Method::GET {
         return success(StatusCode::OK, json!({"status": "alive"}), &request_id);
     }
@@ -509,6 +516,25 @@ pub async fn platform_dispatch(
             &request_id,
         )
         .await;
+        audit_management_request(&username, &method, path, &response);
+        return with_platform_activity_context(response, &username, path);
+    }
+
+    if path == "/sso/config" && method == Method::GET {
+        let response = if has_permission(&state, &username, "manage_security").await {
+            success(
+                StatusCode::OK,
+                crate::sso::config_view(crate::sso::config()),
+                &request_id,
+            )
+        } else {
+            error(
+                StatusCode::FORBIDDEN,
+                "SEC001",
+                "You do not have permission to view security settings",
+                &request_id,
+            )
+        };
         audit_management_request(&username, &method, path, &response);
         return with_platform_activity_context(response, &username, path);
     }
@@ -4561,6 +4587,17 @@ async fn user_routes(
             }
             Err(_) => return unexpected(request_id),
         };
+        // The IdP owns these fields on SCIM-provisioned accounts (step 9b).
+        if existing.get("managed_by").and_then(Value::as_str) == Some("scim")
+            && scim_owned_change(&existing, &payload)
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "USR007",
+                "This user is managed by SCIM; change username, email, active and groups in the identity provider",
+                request_id,
+            );
+        }
         if existing.get("role").and_then(Value::as_str) == Some("admin")
             && !is_admin_user(state, active_user).await
         {
@@ -5480,7 +5517,42 @@ async fn login(
         .and_then(Value::as_str)
         .unwrap_or(email)
         .to_owned();
+    if !crate::sso::config().password_login_allowed(&username) {
+        audit::management_mutation(&username, "user.login", &username, "failed");
+        return error(
+            StatusCode::FORBIDDEN,
+            crate::error_codes::ErrorCode::SSO_REQUIRED,
+            "Sign in with SSO",
+            request_id,
+        );
+    }
     audit::management_mutation(&username, "user.login", &username, "success");
+    let (token, cookies) =
+        match console_session_cookies(state, headers, &user, &username, request_id).await {
+            Ok(session) => session,
+            Err(response) => return response,
+        };
+    let mut response = success(StatusCode::OK, json!({"access_token": token}), request_id);
+    for cookie in cookies {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+/// Signs a console session for `user` and returns the token and the
+/// `csrf_token` and `access_token_cookie` Set-Cookie values. Shared by password
+/// login and SSO sign-in so all of them behave the same.
+pub(crate) async fn console_session_cookies(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: &Value,
+    username: &str,
+    request_id: &str,
+) -> Result<(String, Vec<HeaderValue>), Response> {
+    let Some(storage) = &state.storage else {
+        return Err(unexpected(request_id));
+    };
+    let username = username.to_owned();
     let role = user
         .get("role")
         .and_then(Value::as_str)
@@ -5500,12 +5572,12 @@ async fn login(
     let token = match sign_token(state, &claims) {
         Ok(token) => token,
         Err(_) => {
-            return error(
+            return Err(error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "GTW999",
                 "An unexpected error occurred",
                 request_id,
-            );
+            ));
         }
     };
     let csrf = Uuid::new_v4().to_string();
@@ -5521,10 +5593,8 @@ async fn login(
     let domain_attribute = cookie_domain(headers)
         .map(|domain| format!("; Domain={domain}"))
         .unwrap_or_default();
-    let mut response = success(StatusCode::OK, json!({"access_token": token}), request_id);
-    let cookie_headers = response.headers_mut();
-    cookie_headers.append(
-        header::SET_COOKIE,
+    let mut cookies = Vec::new();
+    cookies.push(
         HeaderValue::from_str(&format!(
             "csrf_token={csrf}; Path=/; Max-Age={expiry_seconds}; SameSite={same_site}{}{}",
             if secure { "; Secure" } else { "" },
@@ -5532,8 +5602,7 @@ async fn login(
         ))
         .unwrap(),
     );
-    cookie_headers.append(
-        header::SET_COOKIE,
+    cookies.push(
         HeaderValue::from_str(&format!(
             "access_token_cookie={token}; Path=/; Max-Age={expiry_seconds}; HttpOnly; SameSite={same_site}{}{}",
             if secure { "; Secure" } else { "" },
@@ -5541,7 +5610,7 @@ async fn login(
         ))
         .unwrap(),
     );
-    response
+    Ok((token, cookies))
 }
 
 async fn register(state: &AppState, mut payload: Value, request_id: &str) -> Response {
@@ -6438,6 +6507,52 @@ fn normalize_create_user_model(payload: &mut Value) -> Result<(), ()> {
 
 /// UpdateUserModel has the same field types as CreateUserModel but every
 /// field is optional; its service discards explicit nulls before `$set`.
+/// Does this update change a field the IdP owns on a SCIM account: username,
+/// email, active, or a group that `SSO_GROUP_MAP` manages? Unchanged values
+/// (a form sending the whole record back) are allowed.
+fn scim_owned_change(existing: &Value, payload: &Value) -> bool {
+    let changed = |field: &str| {
+        payload
+            .get(field)
+            .is_some_and(|value| Some(value) != existing.get(field))
+    };
+    if changed("username") || changed("email") {
+        return true;
+    }
+    if payload
+        .get("active")
+        .and_then(Value::as_bool)
+        .is_some_and(|active| {
+            active != (existing.get("active").and_then(Value::as_bool) != Some(false))
+        })
+    {
+        return true;
+    }
+    let Some(groups) = payload.get("groups").and_then(Value::as_array) else {
+        return false;
+    };
+    let managed: std::collections::HashSet<&str> = crate::sso::config()
+        .group_map
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let pick = |items: &[Value]| -> std::collections::HashSet<String> {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|group| managed.contains(*group))
+            .map(str::to_owned)
+            .collect()
+    };
+    let before = existing
+        .get("groups")
+        .and_then(Value::as_array)
+        .map(|items| pick(items))
+        .unwrap_or_default();
+    pick(groups) != before
+}
+
 fn normalize_update_user_model(payload: &mut Value) -> Result<(), ()> {
     let object = payload.as_object_mut().ok_or(())?;
     object.retain(|field, value| {
@@ -6622,6 +6737,13 @@ async fn user_by(
         .unwrap_or(value)
         .to_owned();
     let mut user = public_user(user);
+    if user.get("managed_by").and_then(Value::as_str) == Some("scim")
+        && has_permission(state, active_user, "manage_users").await
+    {
+        let groups: std::collections::BTreeSet<_> =
+            crate::sso::config().group_map.values().flatten().collect();
+        user["scim_managed_groups"] = json!(groups);
+    }
     let bandwidth_enabled =
         user.get("bandwidth_limit_enabled").and_then(Value::as_bool) != Some(false);
     let bandwidth_limit = user
@@ -6820,15 +6942,30 @@ async fn authorization_routes(
                 .ok()
                 .flatten()
                 .is_some();
-            return success(
-                StatusCode::OK,
-                json!({"active": user.get("active").and_then(Value::as_bool).unwrap_or(false), "revoked": revoked}),
-                request_id,
-            );
+            let mut body = json!({
+                "active": user.get("active").and_then(Value::as_bool).unwrap_or(false),
+                "revoked": revoked,
+            });
+            if let Some(managed_by) = user.get("managed_by").filter(|value| !value.is_null()) {
+                body["managed_by"] = managed_by.clone();
+            }
+            return success(StatusCode::OK, body, request_id);
         }
         if parts[0] == "disable" || parts[0] == "enable" {
             let active = parts[0] == "enable";
             if let Some(storage) = &state.storage {
+                if let Ok(Some(user)) = storage
+                    .find_one("users", &json!({"username": target}))
+                    .await
+                    && user.get("managed_by").and_then(Value::as_str) == Some("scim")
+                {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "USR007",
+                        "This user is managed by SCIM; enable or disable it in the identity provider",
+                        request_id,
+                    );
+                }
                 let update = storage
                     .update_one(
                         "users",
@@ -7114,6 +7251,8 @@ const UNLISTED_PLATFORM_ROUTES: &[(&str, &str)] = &[
     ("GET", "/platform/ai/mcp/tool-calls"),
     ("GET", "/platform/ai/mcp/tool-calls/{log_id}"),
     ("POST", "/platform/ai/mcp/{api_name}/{api_version}/preview"),
+    ("GET", "/platform/sso/status"),
+    ("GET", "/platform/sso/config"),
     ("GET", "/platform/oauth/requests/{request_id}"),
     ("POST", "/platform/oauth/consent"),
     ("GET", "/platform/oauth/connections"),

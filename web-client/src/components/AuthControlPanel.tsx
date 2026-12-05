@@ -7,8 +7,10 @@ import { getJson } from '@/utils/api'
 import ConfirmModal from '@/components/ConfirmModal'
 
 interface UserAuthStatus {
+  username: string
   active: boolean
   revoked: boolean
+  managed_by?: string | null
 }
 
 export default function AuthControlPanel() {
@@ -22,13 +24,14 @@ export default function AuthControlPanel() {
   const [confirmOkMsg, setConfirmOkMsg] = useState<string>('')
   const [confirmTitle, setConfirmTitle] = useState<string>('Confirm Action')
   const [confirmBody, setConfirmBody] = useState<string>('Are you sure?')
+  const currentStatus = status?.username === username.trim() ? status : null
 
   const loadStatus = async (u = username) => {
     if (!u.trim()) return
     try {
       setLoading(true); setError(null)
       const payload = await getJson<any>(`${SERVER_URL}/platform/authorization/admin/status/${encodeURIComponent(u.trim())}`)
-      setStatus({ active: !!payload.active, revoked: !!payload.revoked })
+      setStatus({ username: u.trim(), active: !!payload.active, revoked: !!payload.revoked, managed_by: payload.managed_by })
     } catch (e:any) {
       setError(e?.message || 'Failed to load status'); setStatus(null)
     } finally { setLoading(false) }
@@ -92,10 +95,11 @@ export default function AuthControlPanel() {
               </div>
             </div>
 
-            {status && (
+            {currentStatus && (
               <div className="bg-gray-50 dark:bg-gray-800 rounded-md p-4 text-sm">
-                <div><span className="font-medium">Active:</span> {status.active ? 'Yes' : 'No'}</div>
-                <div><span className="font-medium">Revoked:</span> {status.revoked ? 'Yes' : 'No'}</div>
+                <div><span className="font-medium">Active:</span> {currentStatus.active ? 'Yes' : 'No'}</div>
+                <div><span className="font-medium">Revoked:</span> {currentStatus.revoked ? 'Yes' : 'No'}</div>
+                {currentStatus.managed_by === 'scim' && <p>Account status is managed by the identity provider.</p>}
               </div>
             )}
 
@@ -114,6 +118,7 @@ export default function AuthControlPanel() {
               >
                 Clear Revocation
               </button>
+              {currentStatus && currentStatus.managed_by !== 'scim' && <>
               <button
                 className="btn btn-error"
                 disabled={loading}
@@ -128,6 +133,7 @@ export default function AuthControlPanel() {
               >
                 Enable User
               </button>
+              </>}
             </div>
           </div>
         </div>
