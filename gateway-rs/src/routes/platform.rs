@@ -6942,15 +6942,14 @@ async fn authorization_routes(
                 .ok()
                 .flatten()
                 .is_some();
-            return success(
-                StatusCode::OK,
-                json!({
-                    "active": user.get("active").and_then(Value::as_bool).unwrap_or(false),
-                    "revoked": revoked,
-                    "managed_by": user.get("managed_by"),
-                }),
-                request_id,
-            );
+            let mut body = json!({
+                "active": user.get("active").and_then(Value::as_bool).unwrap_or(false),
+                "revoked": revoked,
+            });
+            if let Some(managed_by) = user.get("managed_by").filter(|value| !value.is_null()) {
+                body["managed_by"] = managed_by.clone();
+            }
+            return success(StatusCode::OK, body, request_id);
         }
         if parts[0] == "disable" || parts[0] == "enable" {
             let active = parts[0] == "enable";
