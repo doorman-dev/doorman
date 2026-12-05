@@ -8,6 +8,7 @@ pub mod error_codes;
 pub mod gateway;
 pub mod hot_reload;
 pub mod middleware;
+pub mod oauth;
 pub mod observability;
 pub mod platform_contract;
 pub mod policy;

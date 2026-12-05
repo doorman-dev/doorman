@@ -40,6 +40,7 @@ pub enum DataPlaneProtocol {
     Grpc,
     GrpcWeb,
     Ai,
+    Mcp,
 }
 
 #[derive(Clone, Debug)]
@@ -60,7 +61,7 @@ pub(crate) async fn early_body_limit(
         DataPlaneProtocol::Graphql => limits.graphql,
         DataPlaneProtocol::Soap => limits.soap,
         DataPlaneProtocol::Grpc | DataPlaneProtocol::GrpcWeb => limits.grpc,
-        DataPlaneProtocol::Ai => limits.ai,
+        DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp => limits.ai,
     };
     let limit = BodyLimits::for_path(path, limit);
     let declared = headers
@@ -228,8 +229,36 @@ pub async fn rest_policy_then_proxy(
     let mut ai_documents = None;
     let result = match documents {
         Ok(mut documents) => {
+            // MCP clients may present a Doorman OAuth access token (`dko_`,
+            // step 8); it lives in storage, so it is resolved here first.
+            let oauth_auth = match request.extensions().get::<crate::routes::ai::AiRoute>() {
+                Some(route)
+                    if protocol == DataPlaneProtocol::Mcp && !policy_request.is_preflight =>
+                {
+                    crate::oauth::server::resolve_access_token(
+                        state.storage.as_deref(),
+                        &policy_request.headers,
+                        &documents,
+                        &route.name,
+                        &route.version,
+                    )
+                    .await
+                }
+                _ => None,
+            };
             // AI callers present a `dk_` key or a JWT in provider-style headers.
-            let ai_auth = if protocol == DataPlaneProtocol::Ai && !policy_request.is_preflight {
+            let ai_auth = if let Some(oauth_auth) = oauth_auth {
+                oauth_auth.map(|principal| {
+                    for name in crate::ai::adapter::INBOUND_CREDENTIAL_HEADERS {
+                        if *name != "cookie" {
+                            policy_request.headers.remove(*name);
+                        }
+                    }
+                    policy_request.ai_principal = Some(principal);
+                })
+            } else if matches!(protocol, DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp)
+                && !policy_request.is_preflight
+            {
                 crate::routes::ai::authenticate(
                     &state,
                     &mut policy_request,
@@ -310,7 +339,7 @@ pub async fn rest_policy_then_proxy(
                 }
                 other => other,
             };
-            if protocol == DataPlaneProtocol::Ai {
+            if matches!(protocol, DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp) {
                 ai_documents = Some(documents);
             }
             outcome
@@ -357,6 +386,14 @@ pub async fn rest_policy_then_proxy(
                 .map(str::to_owned);
             let mut response = if protocol == DataPlaneProtocol::Ai {
                 crate::routes::ai::execute_ai(
+                    &state,
+                    request,
+                    decision.clone(),
+                    ai_documents.as_ref(),
+                )
+                .await?
+            } else if protocol == DataPlaneProtocol::Mcp {
+                crate::routes::mcp::execute_mcp(
                     &state,
                     request,
                     decision.clone(),
@@ -481,6 +518,14 @@ pub async fn rest_policy_then_proxy(
                 apply_lifecycle_headers(&mut response, Some(lifecycle));
                 return Ok(response);
             }
+            // MCP clients start OAuth from this challenge; only credential
+            // failures carry it (a missing group is not fixed by signing in).
+            let challenge = (protocol == DataPlaneProtocol::Mcp
+                && failure.stage == crate::policy::PolicyStage::Authentication
+                && failure.status == StatusCode::UNAUTHORIZED)
+                .then(|| request.extensions().get::<crate::routes::ai::AiRoute>())
+                .flatten()
+                .and_then(|route| crate::oauth::server::challenge(&route.name, &route.version));
             let mut response = (
                 failure.status,
                 Json(PolicyErrorBody {
@@ -490,6 +535,11 @@ pub async fn rest_policy_then_proxy(
             )
                 .into_response();
             apply_lifecycle_headers(&mut response, lifecycle.as_deref());
+            if let Some(challenge) = challenge {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, challenge);
+            }
             Ok(response)
         }
     }
@@ -502,6 +552,7 @@ fn protocol_name(protocol: DataPlaneProtocol) -> &'static str {
         DataPlaneProtocol::Soap => "soap",
         DataPlaneProtocol::Grpc | DataPlaneProtocol::GrpcWeb => "grpc",
         DataPlaneProtocol::Ai => "ai",
+        DataPlaneProtocol::Mcp => "mcp",
     }
 }
 
@@ -680,7 +731,7 @@ async fn execute_rest(
         DataPlaneProtocol::Graphql => limits.graphql,
         DataPlaneProtocol::Soap => limits.soap,
         DataPlaneProtocol::Grpc | DataPlaneProtocol::GrpcWeb => limits.grpc,
-        DataPlaneProtocol::Ai => limits.ai,
+        DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp => limits.ai,
     };
     let body = match to_bytes(body, BodyLimits::for_path(&request_path, body_limit)).await {
         Ok(body) => body,
@@ -1006,9 +1057,10 @@ async fn execute_rest(
         .unwrap_or(match protocol {
             DataPlaneProtocol::Soap => "application/xml",
             DataPlaneProtocol::Grpc | DataPlaneProtocol::GrpcWeb => "application/grpc",
-            DataPlaneProtocol::Rest | DataPlaneProtocol::Graphql | DataPlaneProtocol::Ai => {
-                "application/json"
-            }
+            DataPlaneProtocol::Rest
+            | DataPlaneProtocol::Graphql
+            | DataPlaneProtocol::Ai
+            | DataPlaneProtocol::Mcp => "application/json",
         })
         .to_owned();
     let (body, content_type) = match protocol {
@@ -1018,13 +1070,15 @@ async fn execute_rest(
         DataPlaneProtocol::Grpc | DataPlaneProtocol::GrpcWeb => {
             (bytes.to_vec(), upstream_content_type)
         }
-        // AI traffic never reaches execute_rest; it is handled like REST if it ever does.
-        DataPlaneProtocol::Rest | DataPlaneProtocol::Ai if !is_json => (
+        // AI and MCP traffic never reach execute_rest; handled like REST if they ever do.
+        DataPlaneProtocol::Rest | DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp if !is_json => (
             serde_json::to_vec(&String::from_utf8_lossy(&bytes))
                 .unwrap_or_else(|_| b"null".to_vec()),
             "application/json".to_owned(),
         ),
-        DataPlaneProtocol::Rest | DataPlaneProtocol::Ai => (bytes.to_vec(), upstream_content_type),
+        DataPlaneProtocol::Rest | DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp => {
+            (bytes.to_vec(), upstream_content_type)
+        }
     };
     let mut response = Response::builder()
         .status(status)
@@ -1493,7 +1547,7 @@ fn validate_protocol_request_with_registry(
 ) -> Result<(), crate::policy::PolicyFailure> {
     match protocol {
         // AI bodies are validated by the provider adapter, not endpoint schemas.
-        DataPlaneProtocol::Ai => Ok(()),
+        DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp => Ok(()),
         DataPlaneProtocol::Rest => {
             if let Some(schema) = endpoint_validation {
                 let document: Value = serde_json::from_slice(body)

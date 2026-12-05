@@ -136,7 +136,7 @@ fn apply(
     }
 }
 
-fn origin_allowed(origin: &str, allowed: &[String]) -> bool {
+pub(crate) fn origin_allowed(origin: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|entry| {
         let entry = entry.trim();
         if entry == "*" || entry == origin {

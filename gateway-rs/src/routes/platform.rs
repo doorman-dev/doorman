@@ -513,6 +513,21 @@ pub async fn platform_dispatch(
         return with_platform_activity_context(response, &username, path);
     }
 
+    if path.starts_with("/oauth/") {
+        let response = crate::oauth::console::dispatch(
+            &state,
+            &method,
+            path,
+            &query,
+            payload,
+            &username,
+            &request_id,
+        )
+        .await;
+        audit_management_request(&username, &method, path, &response);
+        return with_platform_activity_context(response, &username, path);
+    }
+
     if path.starts_with("/ai/") || path.starts_with("/analytics/ai/") {
         let response = crate::routes::ai_platform::dispatch(
             &state,
@@ -4700,6 +4715,7 @@ async fn user_routes(
         {
             Ok(true) => {
                 crate::ai::cache::forget_user(state.storage.as_deref(), target).await;
+                crate::oauth::server::revoke_user(state.storage.as_deref(), target).await;
                 audit::management_mutation(active_user, "user.delete", target, "success");
                 message(StatusCode::OK, "User deleted successfully", request_id)
             }
@@ -5650,6 +5666,7 @@ async fn create_user(
         Ok(_) => {
             // A reused username never inherits a deleted account's cached answers.
             crate::ai::cache::forget_user(state.storage.as_deref(), &username).await;
+            crate::oauth::server::revoke_user(state.storage.as_deref(), &username).await;
             if let Some(actor) = actor {
                 audit::management_mutation(actor, "user.create", &username, "success");
             } else {
@@ -7092,6 +7109,17 @@ const UNLISTED_PLATFORM_ROUTES: &[(&str, &str)] = &[
     ("PUT", "/platform/ai/settings"),
     ("GET", "/platform/ai/unified/resolve"),
     ("GET", "/platform/ai/telemetry"),
+    ("GET", "/platform/ai/mcp/status"),
+    ("GET", "/platform/ai/mcp/me"),
+    ("GET", "/platform/ai/mcp/tool-calls"),
+    ("GET", "/platform/ai/mcp/tool-calls/{log_id}"),
+    ("POST", "/platform/ai/mcp/{api_name}/{api_version}/preview"),
+    ("GET", "/platform/oauth/requests/{request_id}"),
+    ("POST", "/platform/oauth/consent"),
+    ("GET", "/platform/oauth/connections"),
+    ("DELETE", "/platform/oauth/connections/{connection_id}"),
+    ("GET", "/platform/oauth/users/{username}/connections"),
+    ("DELETE", "/platform/oauth/users/{username}/connections"),
     ("GET", "/platform/ai/cache"),
     ("DELETE", "/platform/ai/cache/{api_name}/{api_version}"),
     ("GET", "/platform/ai/guardrails"),
@@ -7560,6 +7588,8 @@ const GATEWAY_ROUTES: &[(&str, &[&str])] = &[
     ("/api/grpc/{path:path}", &["OPTIONS"]),
     ("/api/ai/{path:path}", &["GET", "POST"]),
     ("/api/ai/{path:path}", &["OPTIONS"]),
+    ("/api/mcp/{path:path}", &["GET", "POST", "DELETE"]),
+    ("/api/mcp/{path:path}", &["OPTIONS"]),
     ("/api/features", &["GET"]),
     // CORS preflights bypass this table, so only POST is a registered route.
     ("/grpc-web/{api_name}/{service}/{method}", &["POST"]),
@@ -13705,6 +13735,7 @@ fn log_record_matches(record: &Value, query: &HashMap<String, String>) -> bool {
     // AI Gateway → Usage → Requests.
     if query.get("exclude_ai").is_some_and(|flag| flag == "true")
         && (value("api").starts_with("ai:")
+            || value("api").starts_with("mcp:")
             || value("type") == "ai_usage"
             || record.get("ai").is_some_and(|ai| !ai.is_null()))
     {

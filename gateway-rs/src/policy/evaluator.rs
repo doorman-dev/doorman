@@ -257,11 +257,16 @@ fn evaluate_resolved_api(
         }
         subscription_keys.dedup();
         // AI APIs can grant access by group membership alone (AI setup).
-        let group_access_only = crate::platform_contract::is_ai_api(&api)
+        let group_access_only = (crate::platform_contract::is_ai_api(&api)
             && api
                 .pointer("/api_ai_config/require_subscription")
                 .and_then(Value::as_bool)
-                == Some(false);
+                == Some(false))
+            || (crate::platform_contract::is_mcp_api(&api)
+                && api
+                    .pointer("/api_mcp_config/require_subscription")
+                    .and_then(Value::as_bool)
+                    == Some(false));
         let mut subscription = Ok(());
         for key in subscription_keys.iter().filter(|_| !group_access_only) {
             subscription = enforce_subscription(

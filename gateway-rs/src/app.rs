@@ -64,6 +64,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/soap/{*path}", any(soap_policy_then_execute))
         .route("/grpc/{*path}", any(grpc_policy_then_execute))
         .route("/ai/{*path}", any(crate::routes::ai::ai_policy_then_proxy))
+        .route("/mcp/{*path}", any(crate::routes::mcp::mcp_policy_then_proxy))
         .route("/health", any(health))
         .route("/features", get(features))
         .route("/status", any(status))
@@ -157,10 +158,49 @@ pub fn build_router(state: AppState) -> Router {
             security_headers,
         ))
         .layer(axum_middleware::from_fn(request_id));
+    // OAuth authorization server for MCP clients (step 8): answers only when
+    // DOORMAN_PUBLIC_URL is set.
+    let oauth = Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::oauth::server::authorization_server_metadata)
+                .options(crate::oauth::server::preflight),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/api/mcp/{name}/{version}",
+            get(crate::oauth::server::protected_resource_metadata)
+                .options(crate::oauth::server::preflight),
+        )
+        .route(
+            "/oauth/register",
+            axum::routing::post(crate::oauth::server::register)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::oauth::server::MAX_REGISTRATION_BODY_BYTES,
+                ))
+                .options(crate::oauth::server::preflight),
+        )
+        .route("/oauth/authorize", get(crate::oauth::server::authorize))
+        .route(
+            "/oauth/token",
+            axum::routing::post(crate::oauth::server::token)
+                .options(crate::oauth::server::preflight),
+        )
+        .route(
+            "/oauth/revoke",
+            axum::routing::post(crate::oauth::server::revoke)
+                .options(crate::oauth::server::preflight),
+        )
+        .layer(axum_middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ))
+        .layer(axum_middleware::from_fn(request_id))
+        .with_state(state.clone());
     Router::new()
         .nest("/api", api)
         .nest("/platform", platform)
         .merge(grpc_web)
+        .merge(oauth)
         .route("/metrics", get(metrics))
         // Unknown paths still carry the platform response headers.
         .fallback_service(

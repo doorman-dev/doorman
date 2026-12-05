@@ -79,7 +79,7 @@ const RUST_EXTENSION_FIELDS: &[&str] = &[
 /// AI fields are additive Rust extensions; unlike the Python model's fields they
 /// are not defaulted to null on create, so non-AI API documents are unchanged.
 const RUST_EXTENSION_STRING_FIELDS: &[&str] = &["api_ai_provider"];
-const RUST_EXTENSION_OBJECT_FIELDS: &[&str] = &["api_ai_config"];
+const RUST_EXTENSION_OBJECT_FIELDS: &[&str] = &["api_ai_config", "api_mcp_config"];
 
 pub fn normalize_create_api(payload: &Value) -> Result<Value, Vec<Value>> {
     let mut normalized = normalize_api_fields(payload, false)?;
@@ -286,6 +286,9 @@ pub fn is_ai_api(api: &Value) -> bool {
 /// Create-time AI handling: fills the provider's default server when none is
 /// given, then validates. No-op for non-AI APIs.
 pub fn prepare_ai_api(api: &mut Value) -> Result<(), Vec<Value>> {
+    if is_mcp_api(api) {
+        return validate_mcp_api(api);
+    }
     if !is_ai_api(api) {
         return Ok(());
     }
@@ -311,6 +314,9 @@ pub const RESERVED_AI_API_NAME: &str = "v1";
 /// Validates an AI API record (create payload or merged update). No-op for
 /// non-AI APIs. Errors use the Pydantic-style `{loc,msg,type}` items.
 pub fn validate_ai_api(api: &Value) -> Result<(), Vec<Value>> {
+    if is_mcp_api(api) {
+        return validate_mcp_api(api);
+    }
     if !is_ai_api(api) {
         return Ok(());
     }
@@ -569,6 +575,67 @@ pub fn validate_ai_api(api: &Value) -> Result<(), Vec<Value>> {
 }
 
 /// One-line summary of AI validation errors for the `AI009` error message.
+pub fn is_mcp_api(api: &Value) -> bool {
+    api.get("api_type")
+        .and_then(Value::as_str)
+        .is_some_and(|api_type| api_type.eq_ignore_ascii_case("MCP"))
+}
+
+/// Validates an MCP server record (step 8): authenticated, not public, no
+/// transforms, an http(s) upstream and a valid `api_mcp_config` (an absent
+/// config means the defaults).
+pub fn validate_mcp_api(api: &Value) -> Result<(), Vec<Value>> {
+    let mut errors = Vec::new();
+    let mut fail = |field: &str, msg: &str| errors.push(ai_error(field, msg));
+    if api.get("api_public").and_then(Value::as_bool) == Some(true) {
+        fail("api_public", "MCP servers cannot be public");
+    }
+    if api.get("api_auth_required").and_then(Value::as_bool) == Some(false) {
+        fail(
+            "api_auth_required",
+            "MCP servers always require authentication",
+        );
+    }
+    for field in ["api_request_transform", "api_response_transform"] {
+        if api.get(field).is_some_and(|value| {
+            !value.is_null() && value.as_object().is_none_or(|v| !v.is_empty())
+        }) {
+            fail(field, "transforms are not supported on MCP servers");
+        }
+    }
+    let servers: Vec<&str> = api
+        .get("api_servers")
+        .and_then(Value::as_array)
+        .map(|servers| servers.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if servers.iter().all(|server| server.trim().is_empty()) {
+        fail("api_servers", "MCP servers need an upstream URL");
+    } else if servers.iter().any(|server| {
+        url::Url::parse(server.trim())
+            .map(|url| !matches!(url.scheme(), "http" | "https") || url.host_str().is_none())
+            .unwrap_or(true)
+    }) {
+        fail("api_servers", "MCP server URLs must be http or https");
+    }
+    match api.get("api_mcp_config") {
+        None | Some(Value::Null) => {}
+        Some(value @ Value::Object(_)) => match crate::ai::mcp::McpApiConfig::from_value(value) {
+            Ok(config) => {
+                for (field, message) in config.problems() {
+                    fail(&format!("api_mcp_config.{field}"), &message);
+                }
+            }
+            Err(error) => fail("api_mcp_config", &format!("invalid MCP config: {error}")),
+        },
+        Some(_) => fail("api_mcp_config", "MCP config must be an object"),
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 pub fn ai_validation_message(errors: &[Value]) -> String {
     errors
         .iter()

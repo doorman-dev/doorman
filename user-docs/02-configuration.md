@@ -113,6 +113,15 @@ Policy matching trims surrounding whitespace. IPv4 networks accept prefix length
 | `REVOCATION_PURGE_INTERVAL_SECONDS` | `300` | How often expired token revocations and expired AI prompt logs are purged |
 | `DOORMAN_AI_LIVE_TEST` | unset | Set to `1` to opt into live provider tests when separately configured credentials are available. Never required for fixture tests. |
 
+## MCP Gateway
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DOORMAN_PUBLIC_URL` | unset | Canonical public gateway base URL and MCP OAuth issuer. Use HTTPS, or HTTP on loopback for local development. Leave unset to use personal Doorman keys without MCP OAuth. |
+| `DOORMAN_CONSOLE_URL` | Same as `DOORMAN_PUBLIC_URL` | Public base URL of the web console that serves MCP OAuth consent. Set this if the gateway and console use separate URLs. |
+| `DOORMAN_MCP_DEMO_PORT` | `8098` | Local host port for the SDK fixture in `docker/mcp-demo/compose.yaml`. Set the demo registration's upstream URL to match if you change it. |
+| `DOORMAN_MCP_DEMO_TOKEN` | `doorman-mcp-demo-only` | Bearer required by the local SDK fixture. Supply it as the mapped upstream credential through Doorman. |
+
 ## OpenTelemetry
 
 Set these variables on the gateway process or container before startup. See the [AI Gateway OpenTelemetry guide](08-ai-gateway.md#opentelemetry) for a local Collector example and the exported fields.

@@ -67,7 +67,7 @@ pub async fn execute(
         DataPlaneProtocol::Soap => BodyLimits::from_env().soap,
         DataPlaneProtocol::Grpc | DataPlaneProtocol::GrpcWeb => BodyLimits::from_env().grpc,
         DataPlaneProtocol::Rest => BodyLimits::from_env().rest,
-        DataPlaneProtocol::Ai => BodyLimits::from_env().ai,
+        DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp => BodyLimits::from_env().ai,
     };
     let body = match to_bytes(body, BodyLimits::for_path(&request_path, limit)).await {
         Ok(body) => body,
@@ -93,11 +93,13 @@ pub async fn execute(
             )
             .await
         }
-        DataPlaneProtocol::Rest | DataPlaneProtocol::Ai => Ok(policy_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "CRUD501",
-            "CRUD is not supported for this protocol",
-        )),
+        DataPlaneProtocol::Rest | DataPlaneProtocol::Ai | DataPlaneProtocol::Mcp => {
+            Ok(policy_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "CRUD501",
+                "CRUD is not supported for this protocol",
+            ))
+        }
     };
     Ok(match response {
         Ok(response) => response,

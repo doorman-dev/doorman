@@ -239,6 +239,61 @@ pub fn finish(ctx: &mut FinalizeCtx, usage: &AiUsage, cost_nanos: Option<u64>, s
     }
 }
 
+/// A `tools/call {tool}` CLIENT span (OTel MCP conventions v0.1.0) for one
+/// forwarded MCP tool call, or None
+/// when tracing is off. Arguments and results are never recorded.
+pub fn tool_span(api: &str, tool: &str) -> Option<Span> {
+    if !otel::traces_on() {
+        return None;
+    }
+    Some(tracing::info_span!(
+        target: otel::TARGET,
+        "mcp.tools_call",
+        otel.name = %format!("tools/call {tool}"),
+        otel.kind = "client",
+        otel.status_code = Empty,
+        gen_ai.operation.name = "execute_tool",
+        gen_ai.tool.name = tool,
+        mcp.method.name = "tools/call",
+        doorman.api = api,
+        doorman.mcp.status = Empty,
+        rpc.status_code = Empty,
+        "error.type" = Empty,
+    ))
+}
+
+/// Ends a tool span (its end time is its last exit) and counts the call.
+/// `status`: ok, tool_error, error, denied, upstream_error or no_reply.
+pub fn tool_done(
+    span: Option<Span>,
+    api: &str,
+    tool: &str,
+    status: &str,
+    error_type: Option<&str>,
+) {
+    if let Some(span) = span {
+        span.record("doorman.mcp.status", status);
+        if let Some(error_type) = error_type {
+            span.record("otel.status_code", "error");
+            span.record("error.type", error_type);
+            if error_type.parse::<i64>().is_ok_and(|code| code < 0) {
+                span.record("rpc.status_code", error_type);
+            }
+        }
+        span.in_scope(|| {});
+    }
+    if let Some(metrics) = metrics() {
+        metrics.mcp_tool_calls.add(
+            1,
+            &[
+                KeyValue::new("doorman.api", api.to_owned()),
+                KeyValue::new("gen_ai.tool.name", tool.to_owned()),
+                KeyValue::new("doorman.mcp.status", status.to_owned()),
+            ],
+        );
+    }
+}
+
 struct Metrics {
     requests: Counter<u64>,
     cost: Counter<f64>,
@@ -250,6 +305,7 @@ struct Metrics {
     time_to_first_chunk: Histogram<f64>,
     embeddings_duration: Histogram<f64>,
     embeddings_input: Histogram<u64>,
+    mcp_tool_calls: Counter<u64>,
 }
 
 const SECONDS: [f64; 14] = [
@@ -329,6 +385,11 @@ fn metrics() -> Option<&'static Metrics> {
                 "gen_ai.client.embeddings.operation.input_tokens",
                 "Input tokens per embeddings call",
             ),
+            mcp_tool_calls: meter
+                .u64_counter("doorman.mcp.tool_calls")
+                .with_unit("{call}")
+                .with_description("MCP tool calls through Doorman, including refused calls")
+                .build(),
         }
     }))
 }

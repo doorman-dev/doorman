@@ -180,6 +180,20 @@ impl ErrorCode {
     pub const AI_TRANSLATION_FAILED: &str = "AI012";
     /// 404: no AI API the caller can use serves the requested model (unified endpoint).
     pub const AI_NO_PROVIDER_FOR_MODEL: &str = "AI013";
+    /// 400: the API is not a valid MCP server.
+    pub const MCP_INVALID_CONFIG: &str = "MCP001";
+    /// 502: the MCP server rejected the forwarded upstream credential.
+    pub const MCP_UPSTREAM_AUTH: &str = "MCP002";
+    /// 504: the MCP server did not answer in time.
+    pub const MCP_UPSTREAM_TIMEOUT: &str = "MCP003";
+    /// 404: unknown or expired MCP session, or one opened by someone else.
+    pub const MCP_SESSION_NOT_FOUND: &str = "MCP004";
+    /// 400: the body is not JSON-RPC.
+    pub const MCP_INVALID_REQUEST: &str = "MCP005";
+    /// 502: the MCP server could not be reached.
+    pub const MCP_UPSTREAM_UNAVAILABLE: &str = "MCP006";
+    /// 403: a browser Origin the MCP server's CORS settings do not allow.
+    pub const MCP_ORIGIN_NOT_ALLOWED: &str = "MCP007";
 }
 
 pub type ErrorCodes = ErrorCode;

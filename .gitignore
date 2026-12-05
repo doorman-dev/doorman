@@ -72,3 +72,6 @@ target/
 # Private, per-run release logs and reports
 release-evidence/
 system-e2e-evidence/
+
+# Sample protos written by the demo seeder (demo_seed.rs)
+gateway-rs/proto/

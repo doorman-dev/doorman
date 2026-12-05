@@ -4,7 +4,9 @@ import { useCallback, useEffect, useState } from 'react'
 import AiPage from '@/components/AiPage'
 import AiKeysPanel from '@/components/AiKeysPanel'
 import AiBudgetBar from '@/components/AiBudgetBar'
-import AiTabs from '@/components/AiTabs'
+import AiTabs, { useHashTab } from '@/components/AiTabs'
+import McpConnectedApps from '@/components/McpConnectedApps'
+import McpToolsSetup from '@/components/McpToolsSetup'
 import { SignalCopyButton } from '@/components/signal/Signal'
 import { getJson } from '@/utils/api'
 import { SERVER_URL } from '@/utils/config'
@@ -13,6 +15,7 @@ import { aiSnippets, aiUnifiedSnippets } from '@/utils/aiSnippets'
 
 const amount = (budget: BudgetStatus, value: number) => formatBudgetAmount(budget.limit_type, value)
 const periodLabel: Record<string, string> = { minute: 'per minute', hour: 'per hour', day: 'today', week: 'this week', month: 'this month' }
+const MY_AI_TABS = [{ id: 'access', label: 'Access' }, { id: 'tools', label: 'Tools' }, { id: 'connected-apps', label: 'Connected apps' }]
 
 function Allowance({ budget }: { budget: BudgetStatus }) {
   const left = Math.max(0, budget.limit_value - budget.used)
@@ -98,6 +101,7 @@ function AnyModel({ unified }: { unified: NonNullable<AiMyUsage['unified']> }) {
 }
 
 export default function MyAiPage() {
+  const [tab, setTab] = useHashTab(MY_AI_TABS)
   const [data, setData] = useState<AiMyUsage | null>(null)
   const [error, setError] = useState<string | null>(null)
   const load = useCallback(() => {
@@ -106,6 +110,10 @@ export default function MyAiPage() {
   useEffect(() => { load() }, [load])
   const apis = data?.apis || []
   return <AiPage title="My AI" description="Your allowance, your access key and how to connect your tools." className="pt-8 lg:pt-0">
+    <AiTabs tabs={MY_AI_TABS} value={tab} onChange={setTab} label="My AI sections" />
+    {tab === 'connected-apps' && <McpConnectedApps />}
+    {tab === 'tools' && <McpToolsSetup />}
+    {tab === 'access' && <>
     {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
     <section className="card p-6 space-y-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -117,5 +125,6 @@ export default function MyAiPage() {
     <AiKeysPanel showUsage={false} />
     {data?.unified?.enabled && <AnyModel unified={data.unified} />}
     {data && (apis.length ? <Connect apis={apis} /> : <p className="card p-6 text-sm text-gray-600">You don&apos;t have access to any AI providers yet. Ask your administrator to add you.</p>)}
+    </>}
   </AiPage>
 }

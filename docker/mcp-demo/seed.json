@@ -1,0 +1,18 @@
+{
+  "api_name": "demo-mcp",
+  "api_version": "v1",
+  "api_type": "MCP",
+  "api_description": "Synthetic tools for the Doorman MCP walkthrough",
+  "api_servers": ["http://127.0.0.1:8098/mcp"],
+  "api_public": false,
+  "api_auth_required": true,
+  "api_allowed_groups": ["ALL"],
+  "api_mcp_config": {
+    "require_subscription": false,
+    "allowed_tools": ["echo", "add", "demo_status"],
+    "upstream_auth": {
+      "authorization_header": "x-upstream-authorization",
+      "forward_headers": []
+    }
+  }
+}

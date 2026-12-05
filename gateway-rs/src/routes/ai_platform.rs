@@ -94,6 +94,15 @@ pub(crate) async fn dispatch(
         }
         (Method::GET, ["ai", "usage", "me"]) => usage_me(state, username, request_id).await,
         (Method::GET, ["ai", "settings"]) => get_settings(state, request_id).await,
+        (Method::GET, ["ai", "mcp", "status"]) => {
+            if !has_permission(state, username, "manage_ai").await {
+                return forbidden(
+                    "You do not have permission to view MCP gateway settings",
+                    request_id,
+                );
+            }
+            success(StatusCode::OK, crate::oauth::status(), request_id)
+        }
         (Method::GET, ["ai", "telemetry"]) => {
             if !has_permission(state, username, "manage_ai").await {
                 return forbidden(
@@ -219,6 +228,87 @@ pub(crate) async fn dispatch(
                     request_id,
                 ),
             }
+        }
+        (Method::POST, ["ai", "mcp", api_name, api_version, "preview"]) => {
+            if !has_permission(state, username, "manage_apis").await {
+                return forbidden(
+                    "You do not have permission to preview MCP servers",
+                    request_id,
+                );
+            }
+            let api = policy_documents(state).await.and_then(|documents| {
+                documents.apis.into_iter().find(|doc| {
+                    doc.get("api_name").and_then(Value::as_str) == Some(*api_name)
+                        && doc.get("api_version").and_then(Value::as_str) == Some(*api_version)
+                        && crate::platform_contract::is_mcp_api(doc)
+                })
+            });
+            let Some(api) = api else {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    ErrorCode::MCP_INVALID_CONFIG,
+                    "MCP server does not exist",
+                    request_id,
+                );
+            };
+            let headers = payload.get("headers").cloned().unwrap_or(Value::Null);
+            match crate::routes::mcp::preview_tools(state, &api, &headers).await {
+                Ok(body) => success(StatusCode::OK, body, request_id),
+                Err(failure) => error(failure.status, failure.code, &failure.message, request_id),
+            }
+        }
+        (Method::GET, ["ai", "mcp", "me"]) => {
+            let Some(documents) = policy_documents(state).await else {
+                return unexpected(request_id);
+            };
+            let servers = crate::ai::access::find_user(&documents, username)
+                .map(|user| crate::ai::mcp::usable_servers(&documents, user))
+                .unwrap_or_default();
+            let oauth = crate::oauth::config();
+            let servers: Vec<Value> = servers
+                .iter()
+                .map(|server| {
+                    let path = format!("/api/mcp/{}/{}", server.name, server.version);
+                    json!({
+                        "name": server.name,
+                        "version": server.version,
+                        "description": server.description,
+                        "path": path,
+                        "resource": oauth.issuer().map(|issuer| format!("{issuer}{path}")),
+                        "upstream_auth": {
+                            "authorization_header": server.config.upstream_auth.authorization_header,
+                            "forward_headers": server.config.upstream_auth.forward_headers,
+                        },
+                    })
+                })
+                .collect();
+            success(
+                StatusCode::OK,
+                json!({
+                    "servers": servers,
+                    "oauth_enabled": oauth.enabled(),
+                    "public_url": oauth.issuer(),
+                }),
+                request_id,
+            )
+        }
+        (Method::GET, ["ai", "mcp", "tool-calls"]) => {
+            if !has_permission(state, username, "view_logs").await {
+                return forbidden(
+                    "You do not have permission to view MCP tool calls",
+                    request_id,
+                );
+            }
+            list_tool_calls(state, query, request_id).await
+        }
+        (Method::GET, ["ai", "mcp", "tool-calls", id]) => {
+            if !has_permission(state, username, "view_logs").await {
+                return forbidden(
+                    "You do not have permission to view MCP tool calls",
+                    request_id,
+                );
+            }
+            get_tool_call(state, id, request_id).await
         }
         (Method::GET, ["ai", "prompt-logs"]) => {
             if !has_permission(state, username, "view_logs").await {
@@ -2066,6 +2156,115 @@ async fn test_guardrail(state: &AppState, payload: &Value, request_id: &str) -> 
 }
 
 // ── Prompt logs ─────────────────────────────────────────────────────────────
+
+fn tool_call_summary(log: &Value) -> Value {
+    let mut summary = log.clone();
+    if let Some(object) = summary.as_object_mut() {
+        for field in ["arguments_enc", "result_enc", "expires_at", "_id"] {
+            object.remove(field);
+        }
+    }
+    summary
+}
+
+/// `GET /platform/ai/mcp/tool-calls`: newest first, filtered by `api`,
+/// `username`, `tool`, `status`, `start_date`/`end_date` (YYYY-MM-DD), with
+/// totals over the filtered set. Never returns arguments or results.
+async fn list_tool_calls(
+    state: &AppState,
+    query: &HashMap<String, String>,
+    request_id: &str,
+) -> Response {
+    let Some(storage) = &state.storage else {
+        return unexpected(request_id);
+    };
+    let limit = query
+        .get("limit")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 1000);
+    let mut logs = match storage.find_many("mcp_tool_logs", &json!({})).await {
+        Ok(logs) => logs,
+        Err(_) => return unexpected(request_id),
+    };
+    logs.retain(|log| {
+        let field = |key: &str| log.get(key).and_then(Value::as_str).unwrap_or_default();
+        let day = field("at").get(..10).unwrap_or_default().to_owned();
+        ["api", "username", "tool", "status"]
+            .iter()
+            .all(|key| query.get(*key).is_none_or(|wanted| field(key) == wanted))
+            && query
+                .get("start_date")
+                .is_none_or(|start| day.as_str() >= start.as_str())
+            && query
+                .get("end_date")
+                .is_none_or(|end| day.as_str() <= end.as_str())
+    });
+    logs.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    let mut by_status: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut by_tool: std::collections::BTreeMap<(String, String), (u64, u64, u64)> =
+        Default::default();
+    for log in &logs {
+        let status = log["status"].as_str().unwrap_or("unknown").to_owned();
+        *by_status.entry(status.clone()).or_default() += 1;
+        let entry = by_tool
+            .entry((
+                log["api"].as_str().unwrap_or_default().to_owned(),
+                log["tool"].as_str().unwrap_or_default().to_owned(),
+            ))
+            .or_default();
+        entry.0 += 1;
+        if status == "denied" {
+            entry.2 += 1;
+        } else if status != "ok" {
+            entry.1 += 1;
+        }
+    }
+    let by_tool: Vec<Value> = by_tool
+        .into_iter()
+        .map(|((api, tool), (calls, errors, denied))| {
+            json!({"api": api, "tool": tool, "calls": calls, "errors": errors, "denied": denied})
+        })
+        .collect();
+    let calls: Vec<Value> = logs.iter().take(limit).map(tool_call_summary).collect();
+    success(
+        StatusCode::OK,
+        json!({
+            "calls": calls,
+            "totals": {"calls": logs.len(), "by_status": by_status, "by_tool": by_tool},
+        }),
+        request_id,
+    )
+}
+
+async fn get_tool_call(state: &AppState, id: &str, request_id: &str) -> Response {
+    let Some(storage) = &state.storage else {
+        return unexpected(request_id);
+    };
+    match storage
+        .find_one("mcp_tool_logs", &json!({"log_id": id}))
+        .await
+    {
+        Ok(Some(log)) => {
+            use crate::storage::field_encryption::decrypt_value;
+            let parse = |field: &str| {
+                decrypt_value(log[field].as_str())
+                    .map(|text| serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+            };
+            let mut body = tool_call_summary(&log);
+            body["arguments"] = json!(parse("arguments_enc"));
+            body["result"] = json!(parse("result_enc"));
+            success(StatusCode::OK, body, request_id)
+        }
+        Ok(None) => error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::MCP_INVALID_CONFIG,
+            "MCP tool call not found",
+            request_id,
+        ),
+        Err(_) => unexpected(request_id),
+    }
+}
 
 fn prompt_log_summary(log: &Value) -> Value {
     json!({
