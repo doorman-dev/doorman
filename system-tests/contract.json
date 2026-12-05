@@ -88,7 +88,7 @@
     "secret-data-logging-export-redaction",
     "native-mtls-auth-rbac-credits"
   ],
-  "expected_dashboard_routes": 63,
-  "dashboard_routes_sha256": "ad8db48095d59ab52de57dd707989ec9a4222c32b27fb806dca0fa534fa58b74",
+  "expected_dashboard_routes": 66,
+  "dashboard_routes_sha256": "1afd74e53078b7943423a669d0ec4bea8a313c6dd818778102db4f3546f2c558",
   "approved_differences": []
 }
