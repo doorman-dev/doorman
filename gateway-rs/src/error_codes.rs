@@ -128,6 +128,11 @@ impl ErrorCode {
     pub const GTW_CIRCUIT_BREAKER_OPEN: &str = "GTW010";
     pub const GTW_INVALID_ENDPOINT: &str = "GTW011";
     pub const GTW_PROTO_DECODE_ERROR: &str = "GTW013";
+    /// MIG-062 (Python parity): an external issuer's JWKS cannot be used (503).
+    /// The 410 retired-API response also reports GTW015, as in the pinned gateway.
+    pub const GTW_JWKS_UNAVAILABLE: &str = "GTW015";
+    pub const GTW_UNKNOWN_ISSUER: &str = "GTW016";
+    pub const GTW_AUDIENCE_MISMATCH: &str = "GTW017";
     pub const GTW_UNEXPECTED_ERROR: &str = "GTW999";
     pub const CFG_PERMISSION_DENIED: &str = "CFG001";
     pub const CFG_API_PERMISSION_DENIED: &str = "CFG002";
@@ -194,6 +199,14 @@ impl ErrorCode {
     pub const MCP_UPSTREAM_UNAVAILABLE: &str = "MCP006";
     /// 403: a browser Origin the MCP server's CORS settings do not allow.
     pub const MCP_ORIGIN_NOT_ALLOWED: &str = "MCP007";
+    /// 404: SSO (or this SSO method) is not configured.
+    pub const SSO_NOT_CONFIGURED: &str = "SSO001";
+    /// 400: the identity provider's response was rejected (reason logged, not shown).
+    pub const SSO_RESPONSE_REJECTED: &str = "SSO002";
+    /// 403: password login is off because SSO is required.
+    pub const SSO_REQUIRED: &str = "SSO003";
+    /// 403: no Doorman account for this identity and SSO_JIT is off.
+    pub const SSO_NO_ACCOUNT: &str = "SSO004";
 }
 
 pub type ErrorCodes = ErrorCode;

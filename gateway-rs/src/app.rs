@@ -177,6 +177,44 @@ pub fn build_router(state: AppState) -> Router {
                 .options(crate::oauth::server::preflight),
         )
         .route("/oauth/authorize", get(crate::oauth::server::authorize))
+        // Console SSO (step 9).
+        .route("/sso/oidc/login", get(crate::sso::web::oidc_login))
+        .route("/sso/oidc/callback", get(crate::sso::web::oidc_callback))
+        .route("/sso/saml/login", get(crate::sso::saml::saml_login))
+        .route(
+            "/sso/saml/acs",
+            axum::routing::post(crate::sso::saml::saml_acs),
+        )
+        .route("/sso/saml/metadata", get(crate::sso::saml::saml_metadata))
+        // SCIM 2.0 provisioning (step 9b); 404 unless SCIM_TOKEN is set.
+        .route(
+            "/scim/v2/ServiceProviderConfig",
+            get(crate::scim::service_provider_config),
+        )
+        .route("/scim/v2/ResourceTypes", get(crate::scim::resource_types))
+        .route("/scim/v2/Schemas", get(crate::scim::schemas))
+        .route(
+            "/scim/v2/Users",
+            get(crate::scim::list_users).post(crate::scim::create_user),
+        )
+        .route(
+            "/scim/v2/Users/{id}",
+            get(crate::scim::get_user)
+                .put(crate::scim::replace_user)
+                .patch(crate::scim::patch_user)
+                .delete(crate::scim::delete_user),
+        )
+        .route(
+            "/scim/v2/Groups",
+            get(crate::scim::list_groups).post(crate::scim::create_group),
+        )
+        .route(
+            "/scim/v2/Groups/{id}",
+            get(crate::scim::get_group)
+                .put(crate::scim::replace_group)
+                .patch(crate::scim::patch_group)
+                .delete(crate::scim::delete_group),
+        )
         .route(
             "/oauth/token",
             axum::routing::post(crate::oauth::server::token)

@@ -60,6 +60,9 @@ pub struct PolicyRequest {
     /// Set when an AI route authenticated a `dk_` access key; it stands in for
     /// JWT verification, while revocation and active-user checks still run.
     pub ai_principal: Option<crate::ai::keys::AiPrincipal>,
+    /// MIG-062: a bearer JWT from an external issuer, verified (or refused)
+    /// before the policy runs because its JWKS lookup is async.
+    pub external_claims: Option<Result<super::auth::AuthClaims, PolicyFailure>>,
 }
 
 /// JWT claims for the request, or the AI access-key principal's equivalent
@@ -78,7 +81,10 @@ fn request_claims(
             iat: None,
             aud: None,
         }),
-        None => verify_request_token(&request.headers, storage_config),
+        None => match &request.external_claims {
+            Some(result) => result.clone(),
+            None => verify_request_token(&request.headers, storage_config),
+        },
     }
 }
 
@@ -878,6 +884,7 @@ mod tests {
             route_endpoint_check: false,
             endpoint_required: false,
             ai_principal: None,
+            external_claims: None,
         };
         let evaluate = |documents: &mut PolicyDocuments, request: &PolicyRequest| {
             evaluate_rest_policy(
@@ -950,6 +957,7 @@ mod tests {
             route_endpoint_check: false,
             endpoint_required: true,
             ai_principal: None,
+            external_claims: None,
         };
         let failure = evaluate_rest_policy(
             &mut documents,
@@ -1019,6 +1027,7 @@ mod tests {
             route_endpoint_check: false,
             endpoint_required: true,
             ai_principal: None,
+            external_claims: None,
         }
     }
 
@@ -1105,6 +1114,7 @@ mod tests {
             route_endpoint_check: false,
             endpoint_required: true,
             ai_principal: None,
+            external_claims: None,
         };
         let failure = evaluate_rest_policy(
             &mut documents,
@@ -1141,6 +1151,7 @@ mod tests {
             route_endpoint_check: false,
             endpoint_required: true,
             ai_principal: None,
+            external_claims: None,
         };
         let failure = evaluate_rest_policy(
             &mut documents,
@@ -1194,6 +1205,7 @@ mod tests {
             route_endpoint_check: false,
             endpoint_required: true,
             ai_principal: None,
+            external_claims: None,
         };
         let decision = evaluate_rest_policy(
             &mut documents,

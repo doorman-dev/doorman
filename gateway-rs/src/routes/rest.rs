@@ -210,6 +210,7 @@ pub async fn rest_policy_then_proxy(
         route_endpoint_check: protocol == DataPlaneProtocol::Rest,
         endpoint_required: matches!(protocol, DataPlaneProtocol::Rest | DataPlaneProtocol::Soap),
         ai_principal: None,
+        external_claims: None,
     };
 
     let documents = if let Some(injected) = &state.policy_documents {
@@ -269,6 +270,17 @@ pub async fn rest_policy_then_proxy(
             } else {
                 Ok(())
             };
+            // MIG-062: an external issuer's bearer JWT needs an async JWKS lookup.
+            if ai_auth.is_ok()
+                && policy_request.ai_principal.is_none()
+                && !policy_request.is_preflight
+            {
+                policy_request.external_claims = crate::sso::jwt::resolve(
+                    &policy_request.headers,
+                    &state.config.shared_storage.jwt_issuer,
+                )
+                .await;
+            }
             // The pinned tier middleware runs before routing, for every gateway
             // request whose token verifies.
             let mut tier_status = None;
@@ -279,6 +291,10 @@ pub async fn rest_policy_then_proxy(
                         .ai_principal
                         .as_ref()
                         .map(|principal| principal.username.clone())
+                        .or_else(|| match &policy_request.external_claims {
+                            Some(claims) => claims.as_ref().ok().and_then(|c| c.sub.clone()),
+                            None => None,
+                        })
                         .or_else(|| {
                             crate::policy::auth::verify_request_token(
                                 &policy_request.headers,
