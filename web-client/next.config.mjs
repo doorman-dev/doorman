@@ -73,6 +73,7 @@ const nextConfig = {
       // Keep a trailing slash: the gateway distinguishes /platform/tiers/.
       { source: '/platform/:path*/', destination: `${gatewayTarget}/platform/:path*/` },
       { source: '/platform/:path*', destination: `${gatewayTarget}/platform/:path*` },
+      { source: '/sso/:path*', destination: `${gatewayTarget}/sso/:path*` },
       { source: '/api/:path*/', destination: `${gatewayTarget}/api/:path*/` },
       { source: '/api/:path*', destination: `${gatewayTarget}/api/:path*` },
     ]
