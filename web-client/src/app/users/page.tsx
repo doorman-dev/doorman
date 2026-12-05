@@ -8,6 +8,7 @@ import Layout from '@/components/Layout'
 import Pagination from '@/components/Pagination'
 import { ProtectedRoute } from '@/components/ProtectedRoute'
 import { SERVER_URL } from '@/utils/config'
+import UserIdentityBadges, { type UserIdentity } from '@/components/UserIdentityBadges'
 import {
   SignalEmptyState,
   SignalPageHeader,
@@ -18,7 +19,7 @@ import {
   SignalTable
 } from '@/components/signal/Signal'
 
-interface User {
+interface User extends UserIdentity {
   username: string
   email: string
   active: boolean
@@ -99,8 +100,7 @@ const UsersPage = () => {
   }
 
   const handleUserClick = (user: User) => {
-    sessionStorage.setItem('selectedUser', JSON.stringify(user))
-    router.push(`/users/${user.username}`)
+    router.push(`/users/${encodeURIComponent(user.username)}`)
   }
 
   const formatDate = (dateString: string) => {
@@ -179,6 +179,7 @@ const UsersPage = () => {
                             <p className="font-medium text-gray-900 dark:text-white">
                               {user.username}
                             </p>
+                            <UserIdentityBadges managed_by={user.managed_by} sso={user.sso} />
                           </div>
                         </div>
                       </td>

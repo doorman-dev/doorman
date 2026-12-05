@@ -15,6 +15,8 @@ pub mod policy;
 pub mod protocol;
 mod python_scalar;
 pub mod routes;
+pub mod scim;
+pub mod sso;
 pub mod state;
 pub mod storage;
 pub mod tls;

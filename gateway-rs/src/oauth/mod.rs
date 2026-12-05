@@ -64,7 +64,7 @@ impl OauthConfig {
 }
 
 /// An absolute https URL (http only for loopback) with no query or fragment.
-fn url_problem(value: &str) -> Option<&'static str> {
+pub(crate) fn url_problem(value: &str) -> Option<&'static str> {
     let Ok(url) = url::Url::parse(value) else {
         return Some("is not a valid URL");
     };

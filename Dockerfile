@@ -1,4 +1,8 @@
 FROM rust:1.88-slim-bookworm AS rust-builder
+# SAML (samael + xmlsec): bindgen needs libclang, and pkg-config finds xmlsec1.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libclang-dev libxmlsec1-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /build/gateway-rs
 COPY gateway-rs/Cargo.toml gateway-rs/Cargo.lock gateway-rs/rust-toolchain.toml ./
 COPY gateway-rs/src ./src
@@ -23,7 +27,7 @@ RUN NEXT_PUBLIC_PROTECTED_USERS="$NEXT_PUBLIC_PROTECTED_USERS" \
 
 FROM node:22-bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libprotobuf-dev protobuf-compiler \
+    && apt-get install -y --no-install-recommends ca-certificates curl libprotobuf-dev protobuf-compiler libxmlsec1 libxmlsec1-openssl \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=rust-builder /build/doorman-gateway /usr/local/bin/doorman-gateway

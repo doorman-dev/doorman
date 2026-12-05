@@ -13,6 +13,8 @@ const PUBLIC_PATH_PREFIXES = [
   // Gateway routes authenticate themselves and must reach the same-origin
   // proxy instead of being redirected by the page guard.
   '/platform',
+  '/sso',
+  '/scim/v2',
   // Common root-level static assets
   '/favicon.ico',
   '/favicon.png',

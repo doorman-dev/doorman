@@ -43,6 +43,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     restore_metrics();
 
     let config = Config::from_env()?;
+    doorman_gateway::sso::init_from_env()
+        .map_err(|problem| format!("SSO configuration: {problem}"))?;
     let bind_addr = config.bind_addr();
     let state = AppState::from_config(config).await?;
     let storage = state.storage.clone();

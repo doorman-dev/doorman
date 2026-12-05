@@ -8,6 +8,14 @@ import { postJson, getJson } from '@/utils/api'
 
 const DEFAULT_AUTH_REDIRECT = '/'
 
+type SsoProvider = { enabled: boolean; display_name: string | null; login_url: string | null }
+type SsoStatus = {
+  oidc: SsoProvider
+  saml: SsoProvider
+  sso_required: boolean
+  password_login: boolean
+}
+
 function SiteHeader() {
   const [open, setOpen] = useState(false)
   const links: [string, string][] = [['AI governance', 'https://doorman.dev/ai-governance.html'], ['API management', 'https://doorman.dev/api-management.html'], ['Pricing', 'https://doorman.dev/pricing.html']]
@@ -41,24 +49,25 @@ function SiteHeader() {
   )
 }
 
-function getSafeNextPath(nextValue: string | null): string {
-  const candidate = nextValue
-    ? (() => {
-      try {
-        return decodeURIComponent(nextValue)
-      } catch {
-        return nextValue
-      }
-    })()
-    : ''
+function getSafeNextPath(candidate: string | null): string {
+  if (!candidate?.startsWith('/') || candidate.startsWith('//') || candidate.includes('\\')) {
+    return DEFAULT_AUTH_REDIRECT
+  }
+  if ([...candidate].some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) {
+    return DEFAULT_AUTH_REDIRECT
+  }
+  const { pathname } = new URL(candidate, 'https://console.invalid')
+  return pathname === '/login' || pathname.startsWith('/login/') ? DEFAULT_AUTH_REDIRECT : candidate
+}
 
-  if (!candidate || !candidate.startsWith('/') || candidate.startsWith('//')) {
-    return DEFAULT_AUTH_REDIRECT
+function getSsoError(code: string | null): string {
+  switch (code) {
+    case null: return ''
+    case 'SSO001': return 'Single sign-on is unavailable. Contact an administrator.'
+    case 'SSO004': return 'Your identity is not linked to a Doorman account. Contact an administrator.'
+    case 'AUTH007': return 'Your Doorman account is disabled. Contact an administrator.'
+    default: return 'Single sign-on failed. Try again or contact an administrator.'
   }
-  if (candidate === '/login' || candidate.startsWith('/login?')) {
-    return DEFAULT_AUTH_REDIRECT
-  }
-  return candidate
 }
 
 function LoginPageContent() {
@@ -66,12 +75,26 @@ function LoginPageContent() {
   const [password, setPassword] = useState('')
   const [errorMessage, setErrorMessage] = useState('')
   const [isLoading, setIsLoading] = useState(false)
+  const [ssoStatus, setSsoStatus] = useState<SsoStatus | null>()
   const router = useRouter()
   const searchParams = useSearchParams()
   const { checkAuth, isAuthenticated, hasUIAccess } = useAuth()
   const nextPath = getSafeNextPath(searchParams.get('next'))
+  const ssoError = getSsoError(searchParams.get('sso_error'))
+  const passwordRestricted = ssoStatus?.sso_required || ssoStatus?.password_login === false
+  const providers = [
+    { provider: ssoStatus?.oidc, path: '/sso/oidc/login', fallback: 'OIDC' },
+    { provider: ssoStatus?.saml, path: '/sso/saml/login', fallback: 'SAML' },
+  ]
 
   useEffect(() => { document.documentElement.classList.remove('dark') }, [])
+  useEffect(() => {
+    let active = true
+    getJson<SsoStatus>(`${SERVER_URL}/platform/sso/status`)
+      .then(status => { if (active) setSsoStatus(status) })
+      .catch(() => { if (active) setSsoStatus(null) })
+    return () => { active = false }
+  }, [])
   useEffect(() => {
     if (isAuthenticated && hasUIAccess) router.push(nextPath)
     else if (isAuthenticated) {
@@ -85,7 +108,10 @@ function LoginPageContent() {
     event.preventDefault(); setIsLoading(true); setErrorMessage('')
     try {
       try { await postJson(`${SERVER_URL}/platform/authorization`, { email, password }) }
-      catch (error: any) { setErrorMessage(error?.message || 'Invalid email or password'); return }
+      catch (error: any) {
+        setErrorMessage(error?.error_code === 'SSO003' ? 'This account must sign in with SSO.' : error?.message || 'Invalid email or password')
+        return
+      }
       try {
         const meData: any = await getJson(`${SERVER_URL}/platform/user/me`)
         const isSuperAdmin = meData && (meData.username === 'admin' || meData.role === 'admin')
@@ -105,7 +131,45 @@ function LoginPageContent() {
     } finally { setIsLoading(false) }
   }
 
-  return <><SiteHeader /><main className="login-signal"><section className="login-signal__panel"><header className="login-signal__header"><p className="signal-kicker">Gateway access</p><h1>Sign in to Doorman</h1><p>Use your Doorman account to manage gateway configuration, traffic, and access control.</p></header><form onSubmit={handleLogin} className="login-signal__form"><div><label htmlFor="email">Email</label><input id="email" type="email" value={email} onChange={event => setEmail(event.target.value)} required autoComplete="email" placeholder="you@company.com" className="input" disabled={isLoading} /></div><div><label htmlFor="password">Password</label><input id="password" type="password" value={password} onChange={event => setPassword(event.target.value)} required autoComplete="current-password" placeholder="Enter your password" className="input" disabled={isLoading} /></div>{errorMessage && <div className="login-signal__error">{errorMessage}</div>}<button type="submit" disabled={isLoading} className="signal-button signal-button--primary w-full">{isLoading ? 'Signing in…' : 'Sign in'}</button></form><footer>By signing in, you agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.</footer></section></main></>
+  const passwordForm = <form onSubmit={handleLogin} className="grid gap-5">
+    <div className="grid gap-2">
+      <label htmlFor="email">Email</label>
+      <input id="email" type="email" value={email} onChange={event => setEmail(event.target.value)} required autoComplete="email" placeholder="you@company.com" className="input" disabled={isLoading} />
+    </div>
+    <div className="grid gap-2">
+      <label htmlFor="password">Password</label>
+      <input id="password" type="password" value={password} onChange={event => setPassword(event.target.value)} required autoComplete="current-password" placeholder="Enter your password" className="input" disabled={isLoading} />
+    </div>
+    <button type="submit" disabled={isLoading} className="signal-button signal-button--primary">{isLoading ? 'Signing in…' : 'Sign in'}</button>
+  </form>
+
+  return <>
+    <SiteHeader />
+    <main className="login-signal">
+      <section className="login-signal__panel">
+        <header className="login-signal__header">
+          <p className="signal-kicker">Gateway access</p>
+          <h1>Sign in to Doorman</h1>
+          <p>Use your Doorman account to manage gateway configuration, traffic, and access control.</p>
+        </header>
+        <div className="login-signal__form">
+          {(errorMessage || ssoError) && <div className="login-signal__error" role="alert">{errorMessage || ssoError}</div>}
+          {ssoStatus === undefined && <p role="status" className="text-sm">Checking sign-in options…</p>}
+          {providers.map(({ provider, path, fallback }) => provider?.enabled && provider.login_url === path && (
+            <a key={path} href={`${SERVER_URL.replace(/\/$/, '')}${path}?${new URLSearchParams({ return_to: nextPath })}`}
+              className={`signal-button${passwordRestricted ? ' signal-button--primary' : ''}`}>
+              Continue with {provider.display_name || fallback}
+            </a>
+          ))}
+          {ssoStatus !== undefined && (passwordRestricted ? <details>
+            <summary className="cursor-pointer text-sm">Use a recovery account</summary>
+            <div className="mt-4">{passwordForm}</div>
+          </details> : passwordForm)}
+        </div>
+        <footer>By signing in, you agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.</footer>
+      </section>
+    </main>
+  </>
 }
 
 export default function LoginPage() {

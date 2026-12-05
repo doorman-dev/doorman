@@ -14,13 +14,15 @@ import { PROTECTED_USERS, SERVER_URL } from '@/utils/config'
 import { getJson, fetchAllPaginated } from '@/utils/api'
 import SearchableSelect from '@/components/SearchableSelect'
 import AiKeysPanel from '@/components/AiKeysPanel'
+import UserIdentityBadges, { type UserIdentity } from '@/components/UserIdentityBadges'
 
-interface User {
+interface User extends UserIdentity {
   username: string
   email: string
   role: string
   tier_id?: string
   groups: string[]
+  scim_managed_groups?: string[]
   rate_limit_duration: number
   rate_limit_duration_type: string
   rate_limit_enabled?: boolean
@@ -82,6 +84,11 @@ const UserDetailPage = () => {
   const [currentTier, setCurrentTier] = useState<any>(null)
   const [newGroup, setNewGroup] = useState('')
   const isProtected = PROTECTED_USERS.includes((username || '').toLowerCase())
+  const scimManaged = user?.managed_by === 'scim'
+  const editingIdentity = isEditing && !scimManaged
+  const managedGroups = user?.scim_managed_groups
+  const editingGroups = isEditing && (!scimManaged || managedGroups !== undefined)
+  const groups = editingGroups ? editData.groups : user?.groups
   const currentCustomAttrs = (isEditing ? (editData.custom_attributes || {}) : (user?.custom_attributes || {})) as Record<string, string>
   const editCustomAttrCount = Object.keys(currentCustomAttrs).length
 
@@ -104,7 +111,8 @@ const UserDetailPage = () => {
       undefined,
       'cache:groups:all'
     )
-    return items.map((g: any) => g.group_name || g.name || g).filter(Boolean)
+    return items.map((g: any) => g.group_name || g.name || g)
+      .filter(group => group && (!scimManaged || !managedGroups?.includes(group)))
   }
 
   useEffect(() => {
@@ -123,19 +131,17 @@ const UserDetailPage = () => {
   }, [])
 
   useEffect(() => {
+    let active = true
+    setLoading(true)
+    setError(null)
+    setUser(null)
+    setIsEditing(false)
+    setCurrentTier(null)
+
     const initUser = async () => {
       try {
-        let parsedUser: any = null
-        const userData = sessionStorage.getItem('selectedUser')
-
-        if (userData) {
-          parsedUser = JSON.parse(userData)
-        } else if (username) {
-          const fetched = await fetchJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username as string)}`)
-          parsedUser = fetched
-          sessionStorage.setItem('selectedUser', JSON.stringify(fetched))
-        }
-
+        const parsedUser = await fetchJson<User>(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`)
+        if (!active) return
         if (!parsedUser) {
           setError('No user data found')
           setLoading(false)
@@ -151,64 +157,35 @@ const UserDetailPage = () => {
           groups: [...(parsedUser.groups || [])],
           rate_limit_duration: parsedUser.rate_limit_duration,
           rate_limit_duration_type: parsedUser.rate_limit_duration_type,
-          rate_limit_enabled: Boolean((parsedUser as any).rate_limit_enabled),
+          rate_limit_enabled: Boolean(parsedUser.rate_limit_enabled),
           throttle_duration: parsedUser.throttle_duration,
           throttle_duration_type: parsedUser.throttle_duration_type,
           throttle_wait_duration: parsedUser.throttle_wait_duration,
           throttle_wait_duration_type: parsedUser.throttle_wait_duration_type,
           throttle_queue_limit: parsedUser.throttle_queue_limit,
-          throttle_enabled: Boolean((parsedUser as any).throttle_enabled),
+          throttle_enabled: Boolean(parsedUser.throttle_enabled),
           custom_attributes: { ...(parsedUser.custom_attributes || {}) },
           bandwidth_limit_bytes: parsedUser.bandwidth_limit_bytes,
           bandwidth_limit_window: parsedUser.bandwidth_limit_window,
-          bandwidth_limit_enabled: Boolean((parsedUser as any).bandwidth_limit_enabled),
+          bandwidth_limit_enabled: Boolean(parsedUser.bandwidth_limit_enabled),
           active: parsedUser.active,
           ui_access: parsedUser.ui_access
         })
         setLoading(false)
 
-        try {
-          // If we had session data, fetch to ensure it's fresh
-          if (userData) {
-            const refreshed = await fetchJson(`${SERVER_URL}/platform/user/${encodeURIComponent(parsedUser.username)}`)
-            setUser(refreshed)
-            sessionStorage.setItem('selectedUser', JSON.stringify(refreshed))
-            setEditData(prev => ({
-              ...prev,
-              tier_id: refreshed.tier_id,
-              bandwidth_limit_bytes: refreshed.bandwidth_limit_bytes,
-              bandwidth_limit_window: refreshed.bandwidth_limit_window,
-              bandwidth_limit_enabled: Boolean((refreshed as any).bandwidth_limit_enabled),
-              rate_limit_enabled: Boolean((refreshed as any).rate_limit_enabled),
-              throttle_enabled: Boolean((refreshed as any).throttle_enabled),
-            }))
-            parsedUser = refreshed
-          }
-
-          if (parsedUser.tier_id) {
-            try {
-              const tier = await fetchJson(`${SERVER_URL}/platform/tiers/${parsedUser.tier_id}`)
-              if (tier && typeof tier === 'object' && tier.tier_id) {
-                setCurrentTier(tier)
-              } else {
-                setCurrentTier(null)
-              }
-            } catch {
-              setCurrentTier(null)
-            }
-          } else {
-            setCurrentTier(null)
-          }
-        } catch {
-          // Ignore refresh/tier errors
+        if (parsedUser.tier_id) {
+          const tier = await fetchJson(`${SERVER_URL}/platform/tiers/${parsedUser.tier_id}`).catch(() => null)
+          if (active && tier?.tier_id) setCurrentTier(tier)
         }
-      } catch (err) {
+      } catch {
+        if (!active) return
         setError('Failed to load user data')
         setLoading(false)
       }
     }
 
     initUser()
+    return () => { active = false }
   }, [username])
 
   const handleBack = () => {
@@ -264,7 +241,14 @@ const UserDetailPage = () => {
         setError('Maximum 10 custom attributes allowed. Please replace an existing one.')
         return
       }
-      await (await import('@/utils/api')).putJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`, editData)
+      const updates = { ...editData }
+      if (scimManaged) {
+        delete updates.username
+        delete updates.email
+        delete updates.active
+        if (!editingGroups) delete updates.groups
+      }
+      await (await import('@/utils/api')).putJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`, updates)
 
       let refreshedUser: any
       try {
@@ -274,7 +258,6 @@ const UserDetailPage = () => {
         refreshedUser = await fetchJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`)
       }
       setUser(refreshedUser)
-      sessionStorage.setItem('selectedUser', JSON.stringify(refreshedUser))
       setIsEditing(false)
       setSuccess('User updated successfully!')
       setTimeout(() => setSuccess(null), 3000)
@@ -381,7 +364,6 @@ const UserDetailPage = () => {
       setRefreshingUsage(true)
       const refreshedUser = await fetchJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`)
       setUser(refreshedUser)
-      sessionStorage.setItem('selectedUser', JSON.stringify(refreshedUser))
     } catch (err) {
       if (err instanceof Error) setError(err.message)
       else setError('Failed to refresh usage')
@@ -439,6 +421,7 @@ const UserDetailPage = () => {
         <div className="page-header">
           <div>
             <h1 className="page-title">{user?.username || 'User Details'}</h1>
+            {user && <UserIdentityBadges managed_by={user.managed_by} sso={user.sso} />}
             <p className="text-gray-600 dark:text-gray-400 mt-1">
               Manage user account and permissions
             </p>
@@ -540,12 +523,13 @@ const UserDetailPage = () => {
                 <FormHelp docHref="/docs/using-fields.html#users">Update identity, role, status, and UI access.</FormHelp>
               </div>
               <div className="p-6">
+                {scimManaged && <p className="mb-4 text-sm text-gray-600 dark:text-gray-400">The identity provider manages this user’s username, email, status, and mapped groups.</p>}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   <div>
                     <label className="block text-[12px] font-medium text-gray-600 dark:text-white/60 mb-2">
                       Username
                     </label>
-                  {isEditing ? (
+                  {editingIdentity ? (
                     <input
                       type="text"
                       value={editData.username || ''}
@@ -562,7 +546,7 @@ const UserDetailPage = () => {
                     <label className="block text-[12px] font-medium text-gray-600 dark:text-white/60 mb-2">
                       Email
                     </label>
-                  {isEditing ? (
+                  {editingIdentity ? (
                     <input
                       type="email"
                       value={editData.email || ''}
@@ -628,7 +612,7 @@ const UserDetailPage = () => {
                       Status
                       <InfoTooltip text="Inactive users cannot authenticate until re-enabled. Does not affect public or no-auth APIs." />
                     </label>
-                  {isEditing ? (
+                  {editingIdentity ? (
                     <div className="flex items-center">
                       <input
                         type="checkbox"
@@ -761,7 +745,7 @@ const UserDetailPage = () => {
                 <FormHelp docHref="/docs/using-fields.html#access-control">Groups are used in API access checks alongside roles.</FormHelp>
               </div>
               <div className="p-6 space-y-4">
-                {isEditing && (
+                {editingGroups && (
                 <SearchableSelect
                   value={newGroup}
                   onChange={setNewGroup}
@@ -776,9 +760,12 @@ const UserDetailPage = () => {
                 )}
 
                 <div className="space-y-2">
-                  {(isEditing ? editData.groups : user.groups)?.map((group, index) => (
+                  {groups?.map((group, index) => {
+                    const mapped = scimManaged && managedGroups?.includes(group)
+                    const editable = editingGroups && !mapped
+                    return (
                     <div key={index} className="flex items-center gap-2">
-                      {isEditing ? (
+                      {editable ? (
                         <div className="flex-1">
                           <SearchableSelect
                             value={group}
@@ -792,9 +779,10 @@ const UserDetailPage = () => {
                       ) : (
                         <span className="text-sm bg-green-100 dark:bg-green-900/20 text-green-800 dark:text-green-200 px-3 py-1 rounded-full flex-1">
                           {group}
+                          {mapped && <span className="ml-2 text-xs">SCIM managed</span>}
                         </span>
                       )}
-                      {isEditing && (
+                      {editable && (
                         <button
                           onClick={() => removeGroup(index)}
                           className="text-red-600 hover:text-red-800 dark:text-red-400 dark:hover:text-red-200"
@@ -805,10 +793,11 @@ const UserDetailPage = () => {
                         </button>
                       )}
                     </div>
-                  ))}
+                    )
+                  })}
                 </div>
 
-                {(!isEditing ? user.groups : editData.groups)?.length === 0 && (
+                {!groups?.length && (
                   <p className="text-gray-500 dark:text-gray-400 text-sm">No groups assigned</p>
                 )}
               </div>
