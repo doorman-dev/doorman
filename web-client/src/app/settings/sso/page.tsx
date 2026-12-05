@@ -14,7 +14,7 @@ interface SsoConfig {
     issuer: string
     client_id: string
     client_secret_set: boolean
-    scopes: string[]
+    scopes: string
     groups_claim: string
     display_name: string
     redirect_uri: string | null
@@ -41,6 +41,7 @@ interface SsoConfig {
   jwt_issuers: {
     issuer: string
     jwks_uri: string | null
+    resolved_jwks_uri?: string | null
     audiences: string[]
     algorithms: string[]
     username_claim: string
@@ -104,7 +105,7 @@ function SsoSettings() {
             <ConfigValue label="OIDC redirect URI" value={config.oidc.redirect_uri} copy />
             <ConfigValue label="Client ID" value={config.oidc.client_id} copy />
             <ConfigValue label="Client secret" value={config.oidc.client_secret_set ? 'Configured' : 'Not configured'} />
-            <ConfigValue label="Scopes" value={config.oidc.scopes.join(', ')} />
+            <ConfigValue label="Scopes" value={config.oidc.scopes} />
             <ConfigValue label="Groups claim" value={config.oidc.groups_claim} />
           </dl> : <SignalStatusTag>Disabled</SignalStatusTag>}
         </SignalPanel>
@@ -151,7 +152,7 @@ function SsoSettings() {
                 issuer.last_fetch_at ? <SignalStatusTag status="healthy">JWKS fetched</SignalStatusTag> : <SignalStatusTag>No fetch reported</SignalStatusTag>}
             </div>
             <dl className="grid gap-4 sm:grid-cols-2">
-              <ConfigValue label="JWKS URL" value={issuer.jwks_uri ?? 'From issuer discovery'} copy={!!issuer.jwks_uri} />
+              <ConfigValue label="JWKS URL" value={issuer.resolved_jwks_uri ?? issuer.jwks_uri ?? 'From issuer discovery'} copy={!!(issuer.resolved_jwks_uri ?? issuer.jwks_uri)} />
               <ConfigValue label="Audiences" value={issuer.audiences.join(', ')} />
               <ConfigValue label="Algorithms" value={issuer.algorithms.join(', ')} />
               <ConfigValue label="Username claim" value={issuer.username_claim} />

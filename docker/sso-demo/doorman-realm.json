@@ -1,0 +1,103 @@
+{
+  "realm": "doorman",
+  "enabled": true,
+  "sslRequired": "external",
+  "groups": [{ "name": "employees" }],
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@example.test",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Demo",
+      "groups": ["/employees"],
+      "credentials": [{ "type": "password", "value": "local-alice-password", "temporary": false }]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@example.test",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Demo",
+      "groups": ["/employees"],
+      "credentials": [{ "type": "password", "value": "local-bob-password", "temporary": false }]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "doorman-console",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://127.0.0.1:18000/sso/oidc/callback"],
+      "attributes": { "pkce.code.challenge.method": "S256" },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": { "claim.name": "groups", "full.path": "false", "id.token.claim": "true" }
+        }
+      ]
+    },
+    {
+      "clientId": "http://127.0.0.1:18000/sso/saml/metadata",
+      "name": "Doorman SAML",
+      "protocol": "saml",
+      "enabled": true,
+      "redirectUris": ["http://127.0.0.1:18000/sso/saml/acs"],
+      "attributes": {
+        "saml_assertion_consumer_url_post": "http://127.0.0.1:18000/sso/saml/acs",
+        "saml.force.post.binding": "true",
+        "saml.server.signature": "true",
+        "saml.assertion.signature": "true",
+        "saml.client.signature": "false",
+        "saml.signature.algorithm": "RSA_SHA256",
+        "saml_force_name_id_format": "true",
+        "saml_name_id_format": "persistent"
+      },
+      "protocolMappers": [
+        {
+          "name": "email",
+          "protocol": "saml",
+          "protocolMapper": "saml-user-property-mapper",
+          "config": { "user.attribute": "email", "attribute.name": "email" }
+        },
+        {
+          "name": "groups",
+          "protocol": "saml",
+          "protocolMapper": "saml-group-membership-mapper",
+          "config": { "attribute.name": "groups", "single": "true", "full.path": "false" }
+        }
+      ]
+    },
+    {
+      "clientId": "doorman-service",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "local-doorman-service-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "API audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": { "included.custom.audience": "doorman-api", "access.token.claim": "true", "id.token.claim": "false" }
+        },
+        {
+          "name": "Doorman service account",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": { "claim.name": "doorman_username", "claim.value": "api-service", "jsonType.label": "String", "access.token.claim": "true", "id.token.claim": "false" }
+        }
+      ]
+    }
+  ]
+}

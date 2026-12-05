@@ -22,6 +22,7 @@ interface User extends UserIdentity {
   role: string
   tier_id?: string
   groups: string[]
+  scim_managed_groups?: string[]
   rate_limit_duration: number
   rate_limit_duration_type: string
   rate_limit_enabled?: boolean
@@ -85,7 +86,9 @@ const UserDetailPage = () => {
   const isProtected = PROTECTED_USERS.includes((username || '').toLowerCase())
   const scimManaged = user?.managed_by === 'scim'
   const editingIdentity = isEditing && !scimManaged
-  const groups = editingIdentity ? editData.groups : user?.groups
+  const managedGroups = user?.scim_managed_groups
+  const editingGroups = isEditing && (!scimManaged || managedGroups !== undefined)
+  const groups = editingGroups ? editData.groups : user?.groups
   const currentCustomAttrs = (isEditing ? (editData.custom_attributes || {}) : (user?.custom_attributes || {})) as Record<string, string>
   const editCustomAttrCount = Object.keys(currentCustomAttrs).length
 
@@ -108,7 +111,8 @@ const UserDetailPage = () => {
       undefined,
       'cache:groups:all'
     )
-    return items.map((g: any) => g.group_name || g.name || g).filter(Boolean)
+    return items.map((g: any) => g.group_name || g.name || g)
+      .filter(group => group && (!scimManaged || !managedGroups?.includes(group)))
   }
 
   useEffect(() => {
@@ -242,7 +246,7 @@ const UserDetailPage = () => {
         delete updates.username
         delete updates.email
         delete updates.active
-        delete updates.groups
+        if (!editingGroups) delete updates.groups
       }
       await (await import('@/utils/api')).putJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`, updates)
 
@@ -519,7 +523,7 @@ const UserDetailPage = () => {
                 <FormHelp docHref="/docs/using-fields.html#users">Update identity, role, status, and UI access.</FormHelp>
               </div>
               <div className="p-6">
-                {scimManaged && <p className="mb-4 text-sm text-gray-600 dark:text-gray-400">The identity provider manages this user’s username, email, status, and group membership.</p>}
+                {scimManaged && <p className="mb-4 text-sm text-gray-600 dark:text-gray-400">The identity provider manages this user’s username, email, status, and mapped groups.</p>}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   <div>
                     <label className="block text-[12px] font-medium text-gray-600 dark:text-white/60 mb-2">
@@ -741,7 +745,7 @@ const UserDetailPage = () => {
                 <FormHelp docHref="/docs/using-fields.html#access-control">Groups are used in API access checks alongside roles.</FormHelp>
               </div>
               <div className="p-6 space-y-4">
-                {editingIdentity && (
+                {editingGroups && (
                 <SearchableSelect
                   value={newGroup}
                   onChange={setNewGroup}
@@ -756,9 +760,12 @@ const UserDetailPage = () => {
                 )}
 
                 <div className="space-y-2">
-                  {groups?.map((group, index) => (
+                  {groups?.map((group, index) => {
+                    const mapped = scimManaged && managedGroups?.includes(group)
+                    const editable = editingGroups && !mapped
+                    return (
                     <div key={index} className="flex items-center gap-2">
-                      {editingIdentity ? (
+                      {editable ? (
                         <div className="flex-1">
                           <SearchableSelect
                             value={group}
@@ -772,9 +779,10 @@ const UserDetailPage = () => {
                       ) : (
                         <span className="text-sm bg-green-100 dark:bg-green-900/20 text-green-800 dark:text-green-200 px-3 py-1 rounded-full flex-1">
                           {group}
+                          {mapped && <span className="ml-2 text-xs">SCIM managed</span>}
                         </span>
                       )}
-                      {editingIdentity && (
+                      {editable && (
                         <button
                           onClick={() => removeGroup(index)}
                           className="text-red-600 hover:text-red-800 dark:text-red-400 dark:hover:text-red-200"
@@ -785,7 +793,8 @@ const UserDetailPage = () => {
                         </button>
                       )}
                     </div>
-                  ))}
+                    )
+                  })}
                 </div>
 
                 {!groups?.length && (

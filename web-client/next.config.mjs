@@ -74,6 +74,7 @@ const nextConfig = {
       { source: '/platform/:path*/', destination: `${gatewayTarget}/platform/:path*/` },
       { source: '/platform/:path*', destination: `${gatewayTarget}/platform/:path*` },
       { source: '/sso/:path*', destination: `${gatewayTarget}/sso/:path*` },
+      { source: '/scim/v2/:path*', destination: `${gatewayTarget}/scim/v2/:path*` },
       { source: '/api/:path*/', destination: `${gatewayTarget}/api/:path*/` },
       { source: '/api/:path*', destination: `${gatewayTarget}/api/:path*` },
     ]

@@ -6737,6 +6737,13 @@ async fn user_by(
         .unwrap_or(value)
         .to_owned();
     let mut user = public_user(user);
+    if user.get("managed_by").and_then(Value::as_str) == Some("scim")
+        && has_permission(state, active_user, "manage_users").await
+    {
+        let groups: std::collections::BTreeSet<_> =
+            crate::sso::config().group_map.values().flatten().collect();
+        user["scim_managed_groups"] = json!(groups);
+    }
     let bandwidth_enabled =
         user.get("bandwidth_limit_enabled").and_then(Value::as_bool) != Some(false);
     let bandwidth_limit = user
@@ -6937,7 +6944,11 @@ async fn authorization_routes(
                 .is_some();
             return success(
                 StatusCode::OK,
-                json!({"active": user.get("active").and_then(Value::as_bool).unwrap_or(false), "revoked": revoked}),
+                json!({
+                    "active": user.get("active").and_then(Value::as_bool).unwrap_or(false),
+                    "revoked": revoked,
+                    "managed_by": user.get("managed_by"),
+                }),
                 request_id,
             );
         }

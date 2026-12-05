@@ -14,6 +14,7 @@ const PUBLIC_PATH_PREFIXES = [
   // proxy instead of being redirected by the page guard.
   '/platform',
   '/sso',
+  '/scim/v2',
   // Common root-level static assets
   '/favicon.ico',
   '/favicon.png',

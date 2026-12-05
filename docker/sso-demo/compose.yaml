@@ -1,0 +1,85 @@
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: [start-dev, --import-realm, --http-port=18080, --hostname=http://127.0.0.1:18080]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: demo-admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: local-keycloak-admin-only
+    volumes:
+      - ./doorman-realm.json:/opt/keycloak/data/import/doorman-realm.json:ro
+    # A shared namespace keeps the browser and gateway issuer identical while
+    # using the gateway's loopback-only exception for development HTTP IdPs.
+    ports:
+      - 127.0.0.1:18080:18080
+      - 127.0.0.1:18000:3000
+      - 127.0.0.1:18001:3001
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          bash -ec 'exec 3<>/dev/tcp/127.0.0.1/18080;
+          printf "GET /realms/doorman/.well-known/openid-configuration HTTP/1.0\r\n\r\n" >&3;
+          read -r -u 3 status; [[ $$status == *" 200 "* ]]'
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  doorman:
+    image: ${DOORMAN_SSO_DEMO_IMAGE:-doorman:sso-demo}
+    pull_policy: build
+    build:
+      context: ../..
+    network_mode: service:keycloak
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    environment:
+      ENV: development
+      PORT: '3001'
+      WEB_PORT: '3000'
+      GATEWAY_INTERNAL_URL: http://127.0.0.1:3001
+      MEM_OR_EXTERNAL: MEM
+      THREADS: '1'
+      HTTPS_ONLY: 'false'
+      DOORMAN_ADMIN_EMAIL: admin@doorman.dev
+      DOORMAN_ADMIN_PASSWORD: local-doorman-recovery-only
+      JWT_SECRET_KEY: local-doorman-sso-demo-signing-key-only
+      DOORMAN_PUBLIC_URL: http://127.0.0.1:18000
+      DOORMAN_CONSOLE_URL: http://127.0.0.1:18000
+      SSO_OIDC_ISSUER: http://127.0.0.1:18080/realms/doorman
+      SSO_OIDC_CLIENT_ID: doorman-console
+      SSO_OIDC_DISPLAY_NAME: Keycloak OIDC
+      SSO_SAML_IDP_METADATA_URL: http://127.0.0.1:18080/realms/doorman/protocol/saml/descriptor
+      SSO_SAML_EMAIL_ATTRIBUTE: email
+      SSO_SAML_DISPLAY_NAME: Keycloak SAML
+      SSO_GROUP_MAP: '{"employees":["ALL"]}'
+      SSO_REQUIRED: 'true'
+      SSO_BREAKGLASS_USERS: admin
+      SCIM_TOKEN: &scim-token local-doorman-demo-scim-token-only
+      JWT_OIDC_ISSUERS: '[{"issuer":"http://127.0.0.1:18080/realms/doorman","audiences":["doorman-api"],"username_claim":"doorman_username"}]'
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:3001/platform/monitor/liveness]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  seed:
+    image: ${DOORMAN_SSO_DEMO_IMAGE:-doorman:sso-demo}
+    pull_policy: never
+    network_mode: service:keycloak
+    depends_on:
+      doorman:
+        condition: service_healthy
+    environment:
+      SCIM_TOKEN: *scim-token
+      DOORMAN_ADMIN_EMAIL: admin@doorman.dev
+      DOORMAN_ADMIN_PASSWORD: local-doorman-recovery-only
+    volumes:
+      - ./seed.mjs:/seed.mjs:ro
+    entrypoint: [node, /seed.mjs]
+
+  mcp-demo:
+    build:
+      context: ../mcp-demo
+    environment:
+      DOORMAN_MCP_DEMO_TOKEN: doorman-mcp-demo-only
