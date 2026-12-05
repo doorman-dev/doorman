@@ -43,7 +43,7 @@ async fn register(app: &Router) -> String {
         &[],
         Some((
             "application/json",
-            json!({"client_name": "Test client", "redirect_uris": [REDIRECT]}).to_string(),
+            json!({"client_name": "Test client", "redirect_uris": [REDIRECT], "client_uri": "https://example.test"}).to_string(),
         )),
     )
     .await;
@@ -253,7 +253,39 @@ async fn mcp_oauth_flow_end_to_end() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
 
-    // Registration rules.
+    // Registration checks the request schema before accepting client metadata.
+    let invalid_metadata = [
+        json!(["Test client", [REDIRECT], "none"]),
+        json!({"redirect_uris": [REDIRECT, 42]}),
+        json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": 42}),
+    ];
+    for body in invalid_metadata {
+        let response = call(
+            app,
+            Method::POST,
+            "/oauth/register",
+            None,
+            &[],
+            Some(("application/json", body.to_string())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(response).await["error"], "invalid_client_metadata");
+    }
+    let response = call(
+        app,
+        Method::POST,
+        "/oauth/register",
+        None,
+        &[],
+        Some((
+            "application/json",
+            json!({"redirect_uris": [REDIRECT], "extension": "x".repeat(64 * 1024)}).to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
     let response = call(
         app,
         Method::POST,

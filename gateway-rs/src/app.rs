@@ -174,6 +174,9 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/oauth/register",
             axum::routing::post(crate::oauth::server::register)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::oauth::server::MAX_REGISTRATION_BODY_BYTES,
+                ))
                 .options(crate::oauth::server::preflight),
         )
         .route("/oauth/authorize", get(crate::oauth::server::authorize))
