@@ -329,6 +329,11 @@ pub async fn track_active_requests(
     // Keep the request counted until its body is fully sent or abandoned, so
     // long-lived streams stay visible as active connections.
     let (parts, body) = response.into_parts();
+    // Fixed-size bodies are returned unwrapped: `map_frame` drops the size
+    // hint, which would make compression gzip empty responses.
+    if body.size_hint().exact().is_some() {
+        return Response::from_parts(parts, body);
+    }
     let body = body.map_frame(move |frame| {
         let _ = &active_guard;
         frame
