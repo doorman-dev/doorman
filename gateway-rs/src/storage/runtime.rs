@@ -77,11 +77,37 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("invalid stored document: {0}")]
     InvalidDocument(String),
+    #[error("duplicate key: {0}")]
+    DuplicateKey(String),
 }
 impl StorageError {
     pub fn is_duplicate_key(&self) -> bool {
-        matches!(self, Self::Mongo(error) if error.to_string().contains("E11000"))
+        matches!(self, Self::DuplicateKey(_))
+            || matches!(self, Self::Mongo(error) if error.to_string().contains("E11000"))
     }
+}
+
+/// Memory-mode mirror of the unique `users` indexes Mongo enforces, checked
+/// under the same write lock as the append so concurrent creates cannot both win.
+fn memory_unique_conflict(
+    collection: &str,
+    existing: &[Value],
+    value: &Value,
+) -> Option<&'static str> {
+    if collection != "users" {
+        return None;
+    }
+    ["username", "email"].into_iter().find(|field| {
+        value
+            .get(*field)
+            .and_then(Value::as_str)
+            .filter(|candidate| !candidate.is_empty())
+            .is_some_and(|candidate| {
+                existing
+                    .iter()
+                    .any(|item| item.get(*field).and_then(Value::as_str) == Some(candidate))
+            })
+    })
 }
 
 fn restored_document(value: &Value) -> Result<Document, StorageError> {
@@ -1088,13 +1114,14 @@ impl SharedStorage {
             value["_id"] = Value::String(uuid::Uuid::new_v4().to_string());
         }
         if let Some(memory) = &self.memory {
-            memory
-                .collections
-                .write()
-                .await
-                .entry(collection.to_owned())
-                .or_default()
-                .push(value.clone());
+            {
+                let mut collections = memory.collections.write().await;
+                let items = collections.entry(collection.to_owned()).or_default();
+                if let Some(field) = memory_unique_conflict(collection, items, &value) {
+                    return Err(StorageError::DuplicateKey(format!("{collection}.{field}")));
+                }
+                items.push(value.clone());
+            }
             memory.bump_revision();
             self.invalidate_policy_cache().await;
             return Ok(value);
@@ -1134,23 +1161,20 @@ impl SharedStorage {
         let filter_document = restored_document(filter)?;
         let mut update_document = mongodb::bson::to_document(updates)?;
         update_document.remove("_id");
-        let result = self
+        // One atomic operation returns this write's own post-image, even when
+        // the update changes a filtered field or another writer follows.
+        let Some(updated) = self
             .mongo()?
             .collection::<Document>(collection)
-            .update_one(filter_document.clone(), doc! { "$set": update_document })
-            .await?;
-        if result.matched_count == 0 {
+            .find_one_and_update(filter_document, doc! { "$set": update_document })
+            .return_document(mongodb::options::ReturnDocument::After)
+            .await?
+        else {
             return Ok(None);
-        }
+        };
         self.bump_policy_revision().await?;
         self.invalidate_policy_cache().await;
-        self.mongo()?
-            .collection::<Document>(collection)
-            .find_one(filter_document)
-            .await?
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(Into::into)
+        Ok(Some(serde_json::to_value(updated)?))
     }
 
     /// Replace a matching document while preserving its storage identity.
@@ -1187,23 +1211,18 @@ impl SharedStorage {
         let filter_document = restored_document(filter)?;
         let mut replacement_document = mongodb::bson::to_document(&replacement)?;
         replacement_document.remove("_id");
-        let result = self
+        let Some(replaced) = self
             .mongo()?
             .collection::<Document>(collection)
-            .replace_one(filter_document.clone(), replacement_document)
-            .await?;
-        if result.matched_count == 0 {
+            .find_one_and_replace(filter_document, replacement_document)
+            .return_document(mongodb::options::ReturnDocument::After)
+            .await?
+        else {
             return Ok(None);
-        }
+        };
         self.bump_policy_revision().await?;
         self.invalidate_policy_cache().await;
-        self.mongo()?
-            .collection::<Document>(collection)
-            .find_one(filter_document)
-            .await?
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(Into::into)
+        Ok(Some(serde_json::to_value(replaced)?))
     }
 
     pub async fn delete_one(&self, collection: &str, filter: &Value) -> Result<bool, StorageError> {
@@ -1938,5 +1957,39 @@ mod parity_tests {
             item,
             json!({"profile": {"email": "a@example.com"}, "keep": null})
         );
+    }
+}
+
+#[cfg(test)]
+mod unique_user_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn memory_mode_rejects_a_second_user_with_the_same_username_or_email() {
+        let storage = SharedStorage::connect(&crate::config::SharedStorageConfig::default())
+            .await
+            .unwrap();
+        storage
+            .insert_one(
+                "users",
+                json!({"username": "ann", "email": "ann@example.com"}),
+            )
+            .await
+            .unwrap();
+        for duplicate in [
+            json!({"username": "ann", "email": "other@example.com"}),
+            json!({"username": "other", "email": "ann@example.com"}),
+        ] {
+            let error = storage.insert_one("users", duplicate).await.unwrap_err();
+            assert!(error.is_duplicate_key());
+        }
+        storage
+            .insert_one(
+                "users",
+                json!({"username": "bob", "email": "bob@example.com"}),
+            )
+            .await
+            .unwrap();
     }
 }

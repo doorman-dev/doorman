@@ -78,13 +78,14 @@ stop_pid() {
 }
 
 graceful_stop() {
+  local exit_code="${1:-0}"
   trap - SIGTERM SIGINT
   echo "[entrypoint] Stopping services..."
   stop_pid "${RUST_PID:-}"
   stop_pid "${WEB_PID:-}"
   wait "${RUST_PID:-}" 2>/dev/null || true
   wait "${WEB_PID:-}" 2>/dev/null || true
-  exit 0
+  exit "$exit_code"
 }
 trap graceful_stop SIGTERM SIGINT
 
@@ -128,5 +129,18 @@ if [ "${DEMO_SEED:-false}" = "true" ]; then
   ) &
 fi
 
-wait "$RUST_PID" "$WEB_PID" || true
-graceful_stop
+# Return as soon as either service exits. A service exiting on its own is a
+# failure: stop and reap the sibling, then propagate a non-zero status so the
+# container restart policy sees it. SIGTERM/SIGINT still run graceful_stop via
+# the trap and exit 0.
+child_status=0
+exited_pid=""
+wait -n -p exited_pid "$RUST_PID" "$WEB_PID" || child_status=$?
+if [ "$exited_pid" = "$RUST_PID" ]; then
+  exited_name="Rust gateway"
+else
+  exited_name="Next.js web client"
+fi
+echo "[entrypoint] ERROR: $exited_name (PID ${exited_pid:-unknown}) exited unexpectedly with status $child_status."
+if [ "$child_status" -eq 0 ]; then child_status=1; fi
+graceful_stop "$child_status"

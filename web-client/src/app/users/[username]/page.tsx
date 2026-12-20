@@ -11,7 +11,7 @@ import InfoTooltip from '@/components/InfoTooltip'
 import FormHelp from '@/components/FormHelp'
 import { fetchJson } from '@/utils/http'
 import { PROTECTED_USERS, SERVER_URL } from '@/utils/config'
-import { getJson, fetchAllPaginated } from '@/utils/api'
+import { getJson, fetchAllPaginated, postJson, delJson } from '@/utils/api'
 import SearchableSelect from '@/components/SearchableSelect'
 import AiKeysPanel from '@/components/AiKeysPanel'
 import UserIdentityBadges, { type UserIdentity } from '@/components/UserIdentityBadges'
@@ -64,6 +64,34 @@ interface UpdateUserData {
   ui_access?: boolean
 }
 
+// The gateway enforces a positive bandwidth limit unless the flag is
+// explicitly false, so a legacy record with no flag is effectively enabled.
+const effectiveBandwidthEnabled = (u: any) =>
+  u?.bandwidth_limit_enabled !== false && Number(u?.bandwidth_limit_bytes || 0) > 0
+
+const toEditData = (u: User, tierId?: string): UpdateUserData => ({
+  username: u.username,
+  email: u.email,
+  role: u.role,
+  tier_id: tierId,
+  groups: [...(u.groups || [])],
+  rate_limit_duration: u.rate_limit_duration,
+  rate_limit_duration_type: u.rate_limit_duration_type,
+  rate_limit_enabled: Boolean(u.rate_limit_enabled),
+  throttle_duration: u.throttle_duration,
+  throttle_duration_type: u.throttle_duration_type,
+  throttle_wait_duration: u.throttle_wait_duration,
+  throttle_wait_duration_type: u.throttle_wait_duration_type,
+  throttle_queue_limit: u.throttle_queue_limit,
+  throttle_enabled: Boolean(u.throttle_enabled),
+  custom_attributes: { ...(u.custom_attributes || {}) },
+  bandwidth_limit_bytes: u.bandwidth_limit_bytes,
+  bandwidth_limit_window: u.bandwidth_limit_window,
+  bandwidth_limit_enabled: effectiveBandwidthEnabled(u),
+  active: u.active,
+  ui_access: u.ui_access
+})
+
 const UserDetailPage = () => {
   const router = useRouter()
   const params = useParams()
@@ -82,6 +110,9 @@ const UserDetailPage = () => {
   const [deleting, setDeleting] = useState(false)
   const [availableTiers, setAvailableTiers] = useState<any[]>([])
   const [currentTier, setCurrentTier] = useState<any>(null)
+  // Tier membership lives in its own assignment collection, not on the user.
+  const [tierAssignment, setTierAssignment] = useState<any>(null)
+  const assignedTierId: string | undefined = tierAssignment?.tier_id || user?.tier_id
   const [newGroup, setNewGroup] = useState('')
   const isProtected = PROTECTED_USERS.includes((username || '').toLowerCase())
   const scimManaged = user?.managed_by === 'scim'
@@ -121,7 +152,8 @@ const UserDetailPage = () => {
       try {
         const tiers = await fetchJson(`${SERVER_URL}/platform/tiers/`)
         // Ensure tiers is an array
-        setAvailableTiers(Array.isArray(tiers) ? tiers : [])
+        const list = Array.isArray(tiers) ? tiers : ((tiers as any)?.tiers || (tiers as any)?.items || [])
+        setAvailableTiers(Array.isArray(list) ? list : [])
       } catch (err) {
         console.error('Failed to fetch tiers:', err)
         setAvailableTiers([]) // Reset to empty array on error
@@ -137,10 +169,14 @@ const UserDetailPage = () => {
     setUser(null)
     setIsEditing(false)
     setCurrentTier(null)
+    setTierAssignment(null)
 
     const initUser = async () => {
       try {
-        const parsedUser = await fetchJson<User>(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`)
+        const [parsedUser, assignment] = await Promise.all([
+          fetchJson<User>(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`),
+          fetchJson<any>(`${SERVER_URL}/platform/tiers/assignments/${encodeURIComponent(username)}`).catch(() => null)
+        ])
         if (!active) return
         if (!parsedUser) {
           setError('No user data found')
@@ -149,32 +185,13 @@ const UserDetailPage = () => {
         }
 
         setUser(parsedUser)
-        setEditData({
-          username: parsedUser.username,
-          email: parsedUser.email,
-          role: parsedUser.role,
-          tier_id: parsedUser.tier_id,
-          groups: [...(parsedUser.groups || [])],
-          rate_limit_duration: parsedUser.rate_limit_duration,
-          rate_limit_duration_type: parsedUser.rate_limit_duration_type,
-          rate_limit_enabled: Boolean(parsedUser.rate_limit_enabled),
-          throttle_duration: parsedUser.throttle_duration,
-          throttle_duration_type: parsedUser.throttle_duration_type,
-          throttle_wait_duration: parsedUser.throttle_wait_duration,
-          throttle_wait_duration_type: parsedUser.throttle_wait_duration_type,
-          throttle_queue_limit: parsedUser.throttle_queue_limit,
-          throttle_enabled: Boolean(parsedUser.throttle_enabled),
-          custom_attributes: { ...(parsedUser.custom_attributes || {}) },
-          bandwidth_limit_bytes: parsedUser.bandwidth_limit_bytes,
-          bandwidth_limit_window: parsedUser.bandwidth_limit_window,
-          bandwidth_limit_enabled: Boolean(parsedUser.bandwidth_limit_enabled),
-          active: parsedUser.active,
-          ui_access: parsedUser.ui_access
-        })
+        const tierId = assignment?.tier_id || parsedUser.tier_id
+        setTierAssignment(assignment?.tier_id ? assignment : null)
+        setEditData(toEditData(parsedUser, tierId))
         setLoading(false)
 
-        if (parsedUser.tier_id) {
-          const tier = await fetchJson(`${SERVER_URL}/platform/tiers/${parsedUser.tier_id}`).catch(() => null)
+        if (tierId) {
+          const tier = await fetchJson(`${SERVER_URL}/platform/tiers/${encodeURIComponent(tierId)}`).catch(() => null)
           if (active && tier?.tier_id) setCurrentTier(tier)
         }
       } catch {
@@ -203,28 +220,7 @@ const UserDetailPage = () => {
   const handleCancel = () => {
     setIsEditing(false)
     if (user) {
-      setEditData({
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        tier_id: user.tier_id,
-        groups: [...user.groups],
-        rate_limit_duration: user.rate_limit_duration,
-        rate_limit_duration_type: user.rate_limit_duration_type,
-        rate_limit_enabled: Boolean((user as any).rate_limit_enabled),
-        throttle_duration: user.throttle_duration,
-        throttle_duration_type: user.throttle_duration_type,
-        throttle_wait_duration: user.throttle_wait_duration,
-        throttle_wait_duration_type: user.throttle_wait_duration_type,
-        throttle_queue_limit: user.throttle_queue_limit,
-        throttle_enabled: Boolean((user as any).throttle_enabled),
-        custom_attributes: { ...user.custom_attributes },
-        bandwidth_limit_bytes: user.bandwidth_limit_bytes,
-        bandwidth_limit_window: user.bandwidth_limit_window,
-        bandwidth_limit_enabled: Boolean((user as any).bandwidth_limit_enabled),
-        active: user.active,
-        ui_access: user.ui_access
-      })
+      setEditData(toEditData(user, assignedTierId))
     }
   }
 
@@ -241,14 +237,49 @@ const UserDetailPage = () => {
         setError('Maximum 10 custom attributes allowed. Please replace an existing one.')
         return
       }
-      const updates = { ...editData }
+      // Submit only fields the editor changed, so untouched settings (e.g. a
+      // legacy bandwidth flag) are never rewritten by form defaults.
+      const baseline: any = user ? toEditData(user, assignedTierId) : {}
+      const updates: any = {}
+      for (const [key, value] of Object.entries(editData)) {
+        if (JSON.stringify(value) !== JSON.stringify(baseline[key])) updates[key] = value
+      }
+      const tierChanged = 'tier_id' in updates
+      const nextTierId: string | undefined = editData.tier_id
+      delete updates.tier_id
       if (scimManaged) {
         delete updates.username
         delete updates.email
         delete updates.active
         if (!editingGroups) delete updates.groups
       }
-      await (await import('@/utils/api')).putJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`, updates)
+      if (Object.keys(updates).length > 0) {
+        await (await import('@/utils/api')).putJson(`${SERVER_URL}/platform/user/${encodeURIComponent(username)}`, updates)
+      }
+
+      // Tier changes go through the dedicated assignment API.
+      let tierError: string | null = null
+      if (tierChanged) {
+        try {
+          if (nextTierId) {
+            await postJson(`${SERVER_URL}/platform/tiers/assignments`, {
+              user_id: username,
+              tier_id: nextTierId,
+              override_limits: tierAssignment?.override_limits ?? undefined,
+              notes: tierAssignment?.notes ?? undefined
+            })
+            setTierAssignment({ ...(tierAssignment || {}), user_id: username, tier_id: nextTierId })
+            const tier = await fetchJson(`${SERVER_URL}/platform/tiers/${encodeURIComponent(nextTierId)}`).catch(() => null)
+            setCurrentTier(tier?.tier_id ? tier : null)
+          } else {
+            await delJson(`${SERVER_URL}/platform/tiers/assignments/${encodeURIComponent(username)}`)
+            setTierAssignment(null)
+            setCurrentTier(null)
+          }
+        } catch (e: any) {
+          tierError = e?.message || 'Tier change failed'
+        }
+      }
 
       let refreshedUser: any
       try {
@@ -259,6 +290,10 @@ const UserDetailPage = () => {
       }
       setUser(refreshedUser)
       setIsEditing(false)
+      if (tierError) {
+        setError(`User details were saved, but the tier change failed: ${tierError}`)
+        return
+      }
       setSuccess('User updated successfully!')
       setTimeout(() => setSuccess(null), 3000)
     } catch (err) {
@@ -690,7 +725,7 @@ const UserDetailPage = () => {
                       </div>
                     ) : (
                       (() => {
-                        const bwEnabled = Boolean((user as any).bandwidth_limit_enabled) && (Number(user.bandwidth_limit_bytes || 0) > 0)
+                        const bwEnabled = effectiveBandwidthEnabled(user)
                         return (
                           <span className={`badge ${bwEnabled ? 'badge-success' : 'badge-gray'}`}>
                             {bwEnabled ? 'Enabled' : 'Disabled'}

@@ -87,6 +87,9 @@ pub struct GatewayRuntime {
     pub circuits: Mutex<HashMap<String, CircuitEntry>>,
     pub retries_total: AtomicU64,
     pub upstream_timeouts_total: AtomicU64,
+    /// Per-minute (retries, upstream timeouts) for the management monitor,
+    /// keyed by the same minute timestamp as the analytics buckets.
+    pub retry_timeout_minutes: Mutex<BTreeMap<u64, (u64, u64)>>,
     pub memory_snapshot_healthy: AtomicBool,
     pub metrics_persistence_healthy: AtomicBool,
     pub revocation_purge_healthy: AtomicBool,
@@ -180,6 +183,7 @@ impl Default for GatewayRuntime {
             circuits: Mutex::new(HashMap::new()),
             retries_total: AtomicU64::new(0),
             upstream_timeouts_total: AtomicU64::new(0),
+            retry_timeout_minutes: Mutex::new(BTreeMap::new()),
             memory_snapshot_healthy: AtomicBool::new(true),
             metrics_persistence_healthy: AtomicBool::new(true),
             revocation_purge_healthy: AtomicBool::new(true),
@@ -193,7 +197,50 @@ impl Default for GatewayRuntime {
     }
 }
 
+/// Minute buckets retained for the monitor's retry/timeout series (24 hours).
+const RETRY_TIMEOUT_MINUTES_RETAINED: usize = 24 * 60;
+
 impl GatewayRuntime {
+    /// Count one upstream retry: lifetime counter (Prometheus) and the
+    /// current minute bucket (management monitor).
+    pub fn note_retry(&self) {
+        self.retries_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.bump_retry_timeout_minute(1, 0);
+    }
+
+    /// Count one upstream timeout, like [`Self::note_retry`].
+    pub fn note_upstream_timeout(&self) {
+        self.upstream_timeouts_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.bump_retry_timeout_minute(0, 1);
+    }
+
+    /// (retries, timeouts) recorded in the minute starting at `minute_ts`.
+    pub fn retry_timeout_minute(&self, minute_ts: u64) -> (u64, u64) {
+        self.retry_timeout_minutes
+            .lock()
+            .ok()
+            .and_then(|minutes| minutes.get(&minute_ts).copied())
+            .unwrap_or((0, 0))
+    }
+
+    fn bump_retry_timeout_minute(&self, retries: u64, timeouts: u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let minute_ts = (now / 60) * 60;
+        if let Ok(mut minutes) = self.retry_timeout_minutes.lock() {
+            let entry = minutes.entry(minute_ts).or_default();
+            entry.0 += retries;
+            entry.1 += timeouts;
+            while minutes.len() > RETRY_TIMEOUT_MINUTES_RETAINED {
+                minutes.pop_first();
+            }
+        }
+    }
+
     pub fn memory_autosave_config(&self) -> watch::Receiver<MemoryAutosaveConfig> {
         self.memory_autosave_updates.subscribe()
     }

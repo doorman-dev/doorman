@@ -161,9 +161,19 @@ pub(crate) async fn dispatch(
             let filter = json!({"connection_id": connection_id, "username": username});
             match storage.find_one("oauth_connections", &filter).await {
                 Ok(Some(_)) => {
-                    let _ = storage
+                    if storage
                         .update_one("oauth_connections", &filter, &json!({"revoked": true}))
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        crate::observability::audit::management_mutation(
+                            username,
+                            "oauth.connection.revoke",
+                            connection_id,
+                            "failure",
+                        );
+                        return unexpected(request_id);
+                    }
                     crate::observability::audit::management_mutation(
                         username,
                         "oauth.connection.revoke",
@@ -191,7 +201,15 @@ pub(crate) async fn dispatch(
             if !has_permission(state, username, "manage_users").await {
                 return forbidden(request_id);
             }
-            let revoked = revoke_user(Some(storage), target).await;
+            let Ok(revoked) = revoke_user(Some(storage), target).await else {
+                crate::observability::audit::management_mutation(
+                    username,
+                    "oauth.connections.revoke_all",
+                    target,
+                    "failure",
+                );
+                return unexpected(request_id);
+            };
             crate::observability::audit::management_mutation(
                 username,
                 "oauth.connections.revoke_all",

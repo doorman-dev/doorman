@@ -1,6 +1,5 @@
 use std::{
     net::SocketAddr,
-    sync::atomic::Ordering,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -16,7 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     error::GatewayError,
     gateway::{
-        circuit_breaker::{check as circuit_allows, record_failure, record_success},
+        circuit_breaker::{admit as circuit_admit, record_failure_for, record_success_for},
         transforms::{transform_request, transform_response},
     },
     middleware::{
@@ -724,7 +723,7 @@ async fn execute_rest(
         )
             .into_response());
     };
-    if !circuit_allows(&state.runtime.circuits, &circuit_key) {
+    let Some(circuit_generation) = circuit_admit(&state.runtime.circuits, &circuit_key) else {
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(PolicyErrorBody {
@@ -733,7 +732,7 @@ async fn execute_rest(
             }),
         )
             .into_response());
-    }
+    };
     let upstream_path = decision
         .upstream_path
         .clone()
@@ -930,31 +929,25 @@ async fn execute_rest(
                 if matches!(response.status().as_u16(), 500 | 502 | 503 | 504)
                     && attempt < attempts =>
             {
-                record_failure(&state.runtime.circuits, &circuit_key);
-                state.runtime.retries_total.fetch_add(1, Ordering::Relaxed);
+                record_failure_for(&state.runtime.circuits, &circuit_key, circuit_generation);
+                state.runtime.note_retry();
                 retry_backoff(attempt).await;
             }
             Ok(response) => break response,
             Err(error) if error.is_timeout() && attempt < attempts => {
-                record_failure(&state.runtime.circuits, &circuit_key);
-                state.runtime.retries_total.fetch_add(1, Ordering::Relaxed);
-                state
-                    .runtime
-                    .upstream_timeouts_total
-                    .fetch_add(1, Ordering::Relaxed);
+                record_failure_for(&state.runtime.circuits, &circuit_key, circuit_generation);
+                state.runtime.note_retry();
+                state.runtime.note_upstream_timeout();
                 retry_backoff(attempt).await;
             }
             Err(_) if attempt < attempts => {
-                record_failure(&state.runtime.circuits, &circuit_key);
-                state.runtime.retries_total.fetch_add(1, Ordering::Relaxed);
+                record_failure_for(&state.runtime.circuits, &circuit_key, circuit_generation);
+                state.runtime.note_retry();
                 retry_backoff(attempt).await;
             }
             Err(error) if error.is_timeout() => {
-                record_failure(&state.runtime.circuits, &circuit_key);
-                state
-                    .runtime
-                    .upstream_timeouts_total
-                    .fetch_add(1, Ordering::Relaxed);
+                record_failure_for(&state.runtime.circuits, &circuit_key, circuit_generation);
+                state.runtime.note_upstream_timeout();
                 return Ok((
                     StatusCode::GATEWAY_TIMEOUT,
                     Json(PolicyErrorBody {
@@ -965,16 +958,16 @@ async fn execute_rest(
                     .into_response());
             }
             Err(error) => {
-                record_failure(&state.runtime.circuits, &circuit_key);
+                record_failure_for(&state.runtime.circuits, &circuit_key, circuit_generation);
                 return Err(error.into());
             }
         }
     };
     let status = upstream.status();
     if matches!(status.as_u16(), 500 | 502 | 503 | 504) {
-        record_failure(&state.runtime.circuits, &circuit_key);
+        record_failure_for(&state.runtime.circuits, &circuit_key, circuit_generation);
     } else {
-        record_success(&state.runtime.circuits, &circuit_key);
+        record_success_for(&state.runtime.circuits, &circuit_key, circuit_generation);
     }
     if status == StatusCode::NOT_FOUND && protocol != DataPlaneProtocol::Graphql {
         return Ok((
@@ -1581,8 +1574,25 @@ fn validate_protocol_request_with_registry(
                 .and_then(serde_json::Value::as_str)
                 .filter(|query| !query.trim().is_empty())
                 .ok_or_else(|| protocol_failure("GTW011", "GraphQL query is required"))?;
-            let depth = graphql_depth(query)
+            let textual_depth = graphql_depth(query)
                 .ok_or_else(|| protocol_failure("GTW011", "Invalid GraphQL query"))?;
+            let operation_name = document
+                .get("operationName")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty());
+            // Measure the operation that will actually run, with named
+            // fragments expanded; keep the textual count when the light
+            // parser cannot read the document.
+            let analysis = crate::protocol::graphql::analyse_operation(query, operation_name);
+            let (depth, selected_operation) = match analysis {
+                Some(crate::protocol::graphql::OperationAnalysis::Selected { name, depth }) => {
+                    (depth, Some(name))
+                }
+                Some(crate::protocol::graphql::OperationAnalysis::FragmentCycle) => {
+                    return Err(protocol_failure("GTW011", "Invalid GraphQL query"));
+                }
+                None => (textual_depth, None),
+            };
             if graphql_max_depth > 0 && depth > graphql_max_depth {
                 return Err(protocol_failure(
                     "GTW013",
@@ -1593,7 +1603,12 @@ fn validate_protocol_request_with_registry(
             }
             if let Some(schema) = endpoint_validation {
                 let variables = document.get("variables").unwrap_or(&Value::Null);
-                let scoped_schema = graphql_validation_schema(schema, query);
+                let scoped_schema = match selected_operation {
+                    // A parsed document: scope rules to the operation that runs.
+                    Some(Some(name)) => graphql_operation_schema(schema, name),
+                    Some(None) => serde_json::json!({}),
+                    None => graphql_validation_schema(schema, query),
+                };
                 crate::validation::json::validate_json_with_registry(
                     variables,
                     &scoped_schema,
@@ -1667,6 +1682,10 @@ fn graphql_validation_schema(schema: &Value, query: &str) -> Value {
     else {
         return serde_json::json!({});
     };
+    graphql_operation_schema(schema, operation)
+}
+
+fn graphql_operation_schema(schema: &Value, operation: &str) -> Value {
     let mapping = schema
         .get("validation_schema")
         .unwrap_or(schema)
@@ -2372,6 +2391,31 @@ mod tests {
             graphql_validation_schema(&schema, "{ viewer { id } }"),
             json!({})
         );
+    }
+
+    #[test]
+    fn graphql_validation_follows_operation_name_and_fragments() {
+        let schema = json!({"validation_schema": {
+            "B.id": {"required": true}
+        }});
+        // Operation B runs, so its variable rules apply even though A is first.
+        let body = br#"{"query":"query A { x } query B($id: ID) { y }","operationName":"B","variables":{}}"#;
+        let failure = validate_protocol_request(
+            DataPlaneProtocol::Graphql,
+            &Method::POST,
+            body,
+            0,
+            Some(&schema),
+        )
+        .unwrap_err();
+        assert_eq!(failure.error_code, "GTW011");
+
+        // Fragment spreads count toward the executed depth.
+        let deep = br#"{"query":"{ a { ...F } } fragment F on T { b { c } }"}"#;
+        let failure =
+            validate_protocol_request(DataPlaneProtocol::Graphql, &Method::POST, deep, 2, None)
+                .unwrap_err();
+        assert_eq!(failure.error_code, "GTW013");
     }
 
     #[test]

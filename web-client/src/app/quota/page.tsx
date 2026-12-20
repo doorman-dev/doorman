@@ -6,6 +6,15 @@ import { ProtectedRoute } from '@/components/ProtectedRoute'
 import { getJson } from '@/utils/api'
 import { SERVER_URL } from '@/utils/config'
 
+// The quota API computes reset boundaries in UTC but serializes them without an
+// offset; JavaScript would read such a value as local time. Treat offset-free
+// date-times as UTC and keep explicit offsets as given.
+const parseUtcInstant = (value: string) => {
+  const hasOffset = /(Z|[+-]\d{2}:?\d{2})$/i.test(value)
+  const isDateTime = /^\d{4}-\d{2}-\d{2}T/.test(value)
+  return new Date(isDateTime && !hasOffset ? `${value}Z` : value)
+}
+
 interface QuotaStatus {
   quota_type: string
   current_usage: number
@@ -87,13 +96,13 @@ export default function QuotaDashboardPage() {
   }
 
   const formatDate = (dateStr: string) => {
-    const date = new Date(dateStr)
+    const date = parseUtcInstant(dateStr)
     return date.toLocaleString()
   }
 
   const getTimeUntilReset = (resetAt: string) => {
     const now = new Date()
-    const reset = new Date(resetAt)
+    const reset = parseUtcInstant(resetAt)
     const diff = reset.getTime() - now.getTime()
     
     const days = Math.floor(diff / (1000 * 60 * 60 * 24))

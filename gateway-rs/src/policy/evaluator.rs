@@ -468,18 +468,21 @@ fn evaluate_resolved_api(
         ),
         tier_rate_limit_enabled: !storage_config.skip_tier_rate_limit,
         is_crud: bool_field_default(&api, "api_is_crud", false),
-        crud_collection: string_field(&api, "api_crud_collection")
-            .map(str::to_owned)
-            .or_else(|| {
-                bool_field_default(&api, "api_is_crud", false).then(|| {
-                    format!(
-                        "crud_data_{}",
-                        string_field(&api, "api_id")
-                            .unwrap_or("default")
-                            .replace('-', "_")
-                    )
-                })
+        // A binding to a gateway-internal collection (e.g. legacy data saved
+        // before validation existed) resolves to "not configured", never to
+        // the protected records.
+        crud_collection: match string_field(&api, "api_crud_collection") {
+            Some(name) if crate::platform_contract::is_internal_collection(name) => None,
+            Some(name) => Some(name.to_owned()),
+            None => bool_field_default(&api, "api_is_crud", false).then(|| {
+                format!(
+                    "crud_data_{}",
+                    string_field(&api, "api_id")
+                        .unwrap_or("default")
+                        .replace('-', "_")
+                )
             }),
+        },
         crud_schema: api.get("api_crud_schema").cloned(),
         ..Default::default()
     };

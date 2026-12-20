@@ -17,7 +17,14 @@ pub struct MemoryStorage {
     pub collections: Arc<RwLock<HashMap<String, Vec<Value>>>>,
     pub counters: Arc<RwLock<HashMap<String, ExpiringValue>>>,
     pub policy_revision: Arc<AtomicU64>,
+    /// Counter writes since the last expired-entry sweep.
+    counter_writes: Arc<AtomicU64>,
 }
+
+/// Sweep expired counters once per this many writes. Time-bucketed and
+/// one-use keys are rarely touched again after their window, so read-time
+/// expiry alone would let them accumulate indefinitely.
+const COUNTER_SWEEP_INTERVAL: u64 = 4096;
 
 #[derive(Clone)]
 pub struct ExpiringValue {
@@ -58,6 +65,7 @@ impl MemoryStorage {
             collections: Arc::new(RwLock::new(collections)),
             counters: Arc::new(RwLock::new(HashMap::new())),
             policy_revision: Arc::new(AtomicU64::new(0)),
+            counter_writes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -92,9 +100,20 @@ impl MemoryStorage {
         self.policy_revision.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Amortized reclamation of expired counters, run under the caller's write
+    /// lock. It never extends a TTL or touches a live entry.
+    fn maybe_sweep(&self, counters: &mut HashMap<String, ExpiringValue>, now: Instant) {
+        if self.counter_writes.fetch_add(1, Ordering::Relaxed) % COUNTER_SWEEP_INTERVAL
+            == COUNTER_SWEEP_INTERVAL - 1
+        {
+            counters.retain(|_, entry| entry.expires_at.is_none_or(|expiry| expiry > now));
+        }
+    }
+
     pub async fn increment(&self, key: &str, amount: u64, ttl_seconds: u64) -> u64 {
         let mut counters = self.counters.write().await;
         let now = Instant::now();
+        self.maybe_sweep(&mut counters, now);
         if counters
             .get(key)
             .and_then(|entry| entry.expires_at)
@@ -129,11 +148,14 @@ impl MemoryStorage {
     }
 
     pub async fn set_value(&self, key: &str, value: Value, ttl_seconds: u64) {
-        self.counters.write().await.insert(
+        let mut counters = self.counters.write().await;
+        let now = Instant::now();
+        self.maybe_sweep(&mut counters, now);
+        counters.insert(
             key.to_owned(),
             ExpiringValue {
                 value,
-                expires_at: Some(Instant::now() + Duration::from_secs(ttl_seconds.max(1))),
+                expires_at: Some(now + Duration::from_secs(ttl_seconds.max(1))),
             },
         );
     }
@@ -141,5 +163,32 @@ impl MemoryStorage {
     pub async fn clear_runtime(&self) {
         self.counters.write().await.clear();
         self.bump_revision();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_counters_are_reclaimed_without_being_touched_again() {
+        let memory = MemoryStorage::new();
+        memory.counters.write().await.insert(
+            "rate:old-window".to_owned(),
+            ExpiringValue {
+                value: json!(3),
+                expires_at: Some(Instant::now() - Duration::from_secs(1)),
+            },
+        );
+        memory.increment("rate:live", 1, 60).await;
+        for _ in 0..COUNTER_SWEEP_INTERVAL {
+            memory.increment("rate:live", 1, 60).await;
+        }
+        let counters = memory.counters.read().await;
+        assert!(!counters.contains_key("rate:old-window"));
+        assert_eq!(
+            counters.get("rate:live").map(|entry| entry.value.clone()),
+            Some(json!(COUNTER_SWEEP_INTERVAL + 1))
+        );
     }
 }

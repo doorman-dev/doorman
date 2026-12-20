@@ -1,6 +1,7 @@
 'use client'
 
-import React, { createContext, useCallback, useContext, useMemo, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { PAGINATION_TRUNCATED_EVENT } from '@/utils/api'
 
 type ToastKind = 'success' | 'error' | 'info' | 'warning'
 
@@ -44,6 +45,17 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     info: (message, timeoutMs) => push({ kind: 'info', message, timeoutMs }),
     warning: (message, timeoutMs) => push({ kind: 'warning', message, timeoutMs }),
   }), [push])
+
+  // fetchAllPaginated reports when a selector list hit its page cap so a
+  // partial directory is never presented as complete.
+  useEffect(() => {
+    const onTruncated = (event: Event) => {
+      const count = (event as CustomEvent).detail?.count
+      push({ kind: 'warning', message: `Only the first ${count ?? 'several thousand'} items could be loaded; this list is incomplete.`, timeoutMs: 6000 })
+    }
+    window.addEventListener(PAGINATION_TRUNCATED_EVENT, onTruncated)
+    return () => window.removeEventListener(PAGINATION_TRUNCATED_EVENT, onTruncated)
+  }, [push])
 
   return (
     <ToastContext.Provider value={api}>

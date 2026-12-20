@@ -375,7 +375,14 @@ fn stream_error(event: &SseEvent) -> Option<String> {
 impl StreamState {
     fn events(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ()> {
         match &mut self.framer {
-            Framer::Sse(parser) => Ok(parser.push(bytes)),
+            Framer::Sse(parser) => {
+                let events = parser.push(bytes);
+                // A dropped oversized event means the reply is missing content.
+                if parser.overflowed() {
+                    return Err(());
+                }
+                Ok(events)
+            }
             Framer::Aws(decoder) => decoder
                 .push(bytes)
                 .into_iter()
@@ -409,6 +416,12 @@ impl StreamState {
         out
     }
 
+    /// Ends a stream that did not complete: the error event already sent is
+    /// the outcome, so no synthesized finish reason follows it.
+    fn finish_incomplete(&mut self) -> String {
+        "data: [DONE]\n\n".to_owned()
+    }
+
     async fn next_bytes(mut self) -> Option<(Result<Bytes, Infallible>, Self)> {
         if self.done {
             return None;
@@ -418,7 +431,7 @@ impl StreamState {
                 Some(Ok(bytes)) => {
                     let mut out = self.translate(&bytes);
                     if self.done {
-                        out.push_str(&self.finish());
+                        out.push_str(&self.finish_incomplete());
                     }
                     if !out.is_empty() {
                         return Some((Ok(Bytes::from(out)), self));
@@ -427,7 +440,7 @@ impl StreamState {
                 Some(Err(_)) => {
                     self.done = true;
                     let mut out = error_line("The provider's stream ended early");
-                    out.push_str(&self.finish());
+                    out.push_str(&self.finish_incomplete());
                     return Some((Ok(Bytes::from(out)), self));
                 }
                 None => {

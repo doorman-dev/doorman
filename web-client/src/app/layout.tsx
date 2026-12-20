@@ -6,7 +6,7 @@ import { Toaster } from 'react-hot-toast'
 
 export const metadata: Metadata = {
   title: 'Doorman',
-  description: 'Gateway for your APIs and AI providers.',
+  description: 'The AI gateway for teams: keys, budgets and spend in one place.',
   icons: { icon: [{ url: '/favicon.svg?v=8', type: 'image/svg+xml' }], apple: [{ url: '/apple-touch-icon.png?v=8', sizes: '180x180', type: 'image/png' }] },
 }
 

@@ -57,7 +57,10 @@ pub async fn grpc_policy_then_execute(
     tracing::info!(path = %path, subpath = %subpath, api_name = %api_name, version = %version, "grpc_policy_then_execute");
     let get = request.method() == http::Method::GET;
     let (parts, body) = request.into_parts();
-    let limit = BodyLimits::for_path(parts.uri.path(), BodyLimits::from_env().default);
+    // Buffer up to the gRPC-specific allowance already enforced on the declared
+    // length above, so raising MAX_BODY_SIZE_BYTES_GRPC above the generic
+    // limit is honored for the actual read too.
+    let limit = BodyLimits::for_path(parts.uri.path(), BodyLimits::from_env().grpc);
     let Ok(bytes) = to_bytes(body, limit).await else {
         return Ok(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,

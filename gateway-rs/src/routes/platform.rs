@@ -158,10 +158,17 @@ pub async fn platform_dispatch(
     OriginalUri(uri): OriginalUri,
     request: Request,
 ) -> Response {
+    // Native TLS attaches TlsConnectionInfo instead of a bare SocketAddr.
     let direct_addr = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|value| value.0);
+        .map(|value| value.0)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<ConnectInfo<crate::tls::TlsConnectionInfo>>()
+                .map(|value| value.0.peer)
+        });
     let method = request.method().clone();
     let headers = request.headers().clone();
     let request_id = request_id_from(&headers);
@@ -176,8 +183,25 @@ pub async fn platform_dispatch(
     {
         return response;
     }
-    let body_limit = BodyLimits::for_path(uri.path(), BodyLimits::from_env().default);
-    let body = match to_bytes(request.into_body(), body_limit).await {
+    // Monitor and security-settings routes are exempt from the configured body
+    // limit (pinned Python behavior), but that must not mean "unbounded": a
+    // bodyless read is never materialized, and other methods get a finite cap
+    // comfortably above any legitimate settings payload. Operator exclusions
+    // via BODY_LIMIT_EXCLUDE_PATHS keep their explicit unlimited behavior.
+    let default_limit = BodyLimits::from_env().default;
+    let platform_exempt =
+        uri.path().starts_with("/platform/monitor/") || uri.path() == "/platform/security/settings";
+    let body_limit = if platform_exempt {
+        default_limit.max(PLATFORM_EXEMPT_BODY_CAP)
+    } else {
+        BodyLimits::for_path(uri.path(), default_limit)
+    };
+    let body = if platform_exempt && matches!(method, Method::GET | Method::HEAD) {
+        Ok(axum::body::Bytes::new())
+    } else {
+        to_bytes(request.into_body(), body_limit).await
+    };
+    let body = match body {
         Ok(bytes) => bytes,
         Err(_) => {
             return error(
@@ -4070,7 +4094,7 @@ async fn api_routes(
         return match storage.find_many("apis", &json!({})).await {
             Ok(items) => success(
                 StatusCode::OK,
-                paginate_apis(items.into_iter().map(strip_internal).collect(), query),
+                paginate_apis(items.into_iter().map(public_api).collect(), query),
                 request_id,
             ),
             Err(_) => unexpected(request_id),
@@ -4379,6 +4403,7 @@ async fn api_routes(
                 request_id,
             );
         }
+        carry_ws_security_password(&mut payload, &existing);
         return match storage.update_one("apis", &filter, &payload).await {
             Ok(Some(_)) => {
                 audit::management_mutation(
@@ -4571,6 +4596,15 @@ async fn user_routes(
                     request_id,
                 );
             }
+            // Administrator-set usage controls are not self-service: drop them
+            // rather than reject, so ordinary profile saves keep working.
+            if !suffix.ends_with("/update-password")
+                && let Some(fields) = payload.as_object_mut()
+            {
+                fields.retain(|field, _| {
+                    matches!(field.as_str(), "email" | "password" | "custom_attributes")
+                });
+            }
         }
         let existing = match storage
             .find_one("users", &json!({"username": target}))
@@ -4598,7 +4632,8 @@ async fn user_routes(
                 request_id,
             );
         }
-        if existing.get("role").and_then(Value::as_str) == Some("admin")
+        if let Some(existing_role) = existing.get("role").and_then(Value::as_str)
+            && role_requires_admin(state, existing_role).await
             && !is_admin_user(state, active_user).await
         {
             return error(
@@ -4623,7 +4658,9 @@ async fn user_routes(
             );
         }
         if let Some(role_name) = payload.get("role").and_then(Value::as_str) {
-            if role_name == "admin" && !is_admin_user(state, active_user).await {
+            if role_requires_admin(state, role_name).await
+                && !is_admin_user(state, active_user).await
+            {
                 return error(
                     StatusCode::FORBIDDEN,
                     "USR013",
@@ -4649,7 +4686,7 @@ async fn user_routes(
                     request_id,
                 );
             }
-            let password_hash = match bcrypt::hash(password, bcrypt::DEFAULT_COST) {
+            let password_hash = match hash_password_off_runtime(password).await {
                 Ok(password_hash) => password_hash,
                 Err(_) => return unexpected(request_id),
             };
@@ -4663,7 +4700,7 @@ async fn user_routes(
                     request_id,
                 );
             }
-            let password_hash = match bcrypt::hash(password, bcrypt::DEFAULT_COST) {
+            let password_hash = match hash_password_off_runtime(password).await {
                 Ok(password_hash) => password_hash,
                 Err(_) => return unexpected(request_id),
             };
@@ -4736,7 +4773,8 @@ async fn user_routes(
             }
             Err(_) => return unexpected(request_id),
         };
-        if existing.get("role").and_then(Value::as_str) == Some("admin")
+        if let Some(existing_role) = existing.get("role").and_then(Value::as_str)
+            && role_requires_admin(state, existing_role).await
             && !is_admin_user(state, active_user).await
         {
             return error(
@@ -4752,7 +4790,7 @@ async fn user_routes(
         {
             Ok(true) => {
                 crate::ai::cache::forget_user(state.storage.as_deref(), target).await;
-                crate::oauth::server::revoke_user(state.storage.as_deref(), target).await;
+                let _ = crate::oauth::server::revoke_user(state.storage.as_deref(), target).await;
                 audit::management_mutation(active_user, "user.delete", target, "success");
                 message(StatusCode::OK, "User deleted successfully", request_id)
             }
@@ -5491,10 +5529,11 @@ async fn login(
         },
     };
     let hash = password_hash(&user);
-    if hash
-        .as_deref()
-        .is_none_or(|hash| !bcrypt::verify(password, hash).unwrap_or(false))
-    {
+    let verified = match hash {
+        Some(hash) => verify_password_off_runtime(password, hash).await,
+        None => false,
+    };
+    if !verified {
         audit::management_mutation("anonymous", "user.login", email, "failed");
         return error(
             StatusCode::BAD_REQUEST,
@@ -5613,7 +5652,7 @@ pub(crate) async fn console_session_cookies(
     Ok((token, cookies))
 }
 
-async fn register(state: &AppState, mut payload: Value, request_id: &str) -> Response {
+async fn register(state: &AppState, payload: Value, request_id: &str) -> Response {
     let email = payload
         .get("email")
         .and_then(Value::as_str)
@@ -5632,9 +5671,15 @@ async fn register(state: &AppState, mut payload: Value, request_id: &str) -> Res
             request_id,
         );
     }
-    payload["username"] = json!(email.split('@').next().unwrap_or(""));
-    payload["role"] = json!("user");
-    payload["active"] = json!(true);
+    // Public signup only supplies credentials; every policy-bearing field
+    // (groups, UI access, rate/throttle/bandwidth limits) takes server defaults.
+    let mut payload = json!({
+        "email": email,
+        "password": password,
+        "username": email.split('@').next().unwrap_or(""),
+        "role": "user",
+        "active": true,
+    });
     create_user(state, &mut payload, None, request_id).await
 }
 
@@ -5656,7 +5701,7 @@ async fn create_user(
         );
     }
     if let (Some(actor), Some(role_name)) = (actor, payload.get("role").and_then(Value::as_str)) {
-        if role_name == "admin" && !is_admin_user(state, actor).await {
+        if role_requires_admin(state, role_name).await && !is_admin_user(state, actor).await {
             return error(
                 StatusCode::FORBIDDEN,
                 "USR015",
@@ -5723,7 +5768,7 @@ async fn create_user(
             request_id,
         );
     }
-    let password_hash = match bcrypt::hash(password, bcrypt::DEFAULT_COST) {
+    let password_hash = match hash_password_off_runtime(&password).await {
         Ok(password_hash) => password_hash,
         Err(_) => return unexpected(request_id),
     };
@@ -5735,7 +5780,7 @@ async fn create_user(
         Ok(_) => {
             // A reused username never inherits a deleted account's cached answers.
             crate::ai::cache::forget_user(state.storage.as_deref(), &username).await;
-            crate::oauth::server::revoke_user(state.storage.as_deref(), &username).await;
+            let _ = crate::oauth::server::revoke_user(state.storage.as_deref(), &username).await;
             if let Some(actor) = actor {
                 audit::management_mutation(actor, "user.create", &username, "success");
             } else {
@@ -5743,6 +5788,13 @@ async fn create_user(
             }
             message(StatusCode::CREATED, "User created successfully", request_id)
         }
+        // A concurrent create won the unique username/email slot.
+        Err(err) if err.is_duplicate_key() => error(
+            StatusCode::BAD_REQUEST,
+            "USR001",
+            "Username or email already exists",
+            request_id,
+        ),
         Err(_) => unexpected(request_id),
     }
 }
@@ -7852,23 +7904,40 @@ async fn authorize(
             request_id,
         ));
     }
-    if let Ok(Some(_revocation)) = storage
+    // An unreadable revocation list is an indeterminate decision: fail closed.
+    let revocation_unavailable = |request_id: &str| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GTW006",
+            "Authorization service temporarily unavailable",
+            request_id,
+        )
+    };
+    match storage
         .find_one(
             "revocations",
             &json!({"type": "revoke_all", "username": username}),
         )
         .await
     {
-        return Err(unauthenticated(
-            method,
-            path,
-            "Token has been revoked",
-            request_id,
-        ));
+        Ok(Some(_revocation)) => {
+            return Err(unauthenticated(
+                method,
+                path,
+                "Token has been revoked",
+                request_id,
+            ));
+        }
+        Ok(None) => {}
+        Err(_) => return Err(revocation_unavailable(request_id)),
     }
     if let Some(jti) = claims.jti.as_deref() {
         let filter = json!({"type": "jti", "username": username, "jti": jti});
-        if let Ok(Some(revocation)) = storage.find_one("revocations", &filter).await {
+        let revocation = match storage.find_one("revocations", &filter).await {
+            Ok(revocation) => revocation,
+            Err(_) => return Err(revocation_unavailable(request_id)),
+        };
+        if let Some(revocation) = revocation {
             let expired = revocation
                 .get("expires_at")
                 .and_then(Value::as_u64)
@@ -7935,6 +8004,29 @@ async fn is_admin_user(state: &AppState, username: &str) -> bool {
         return false;
     };
     is_admin_role(state, role_name).await
+}
+
+/// Whether assigning or managing `role_name` requires an administrator actor.
+/// Recognizes every admin identity `is_admin_role` does, and fails closed when
+/// the role record cannot be read, so unreadable data never authorizes elevation.
+async fn role_requires_admin(state: &AppState, role_name: &str) -> bool {
+    if matches!(
+        role_name.trim().to_ascii_lowercase().as_str(),
+        "admin" | "platform admin"
+    ) {
+        return true;
+    }
+    let Some(storage) = &state.storage else {
+        return true;
+    };
+    match storage
+        .find_one("roles", &json!({"role_name": role_name}))
+        .await
+    {
+        Ok(Some(role)) => role.get("platform_admin").and_then(Value::as_bool) == Some(true),
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 async fn is_admin_role(state: &AppState, role_name: &str) -> bool {
@@ -8377,8 +8469,8 @@ async fn monitor_metrics(
                     "bytes_in": point.bytes_in,
                     "bytes_out": point.bytes_out,
                     "error_rate": if point.requests == 0 { 0.0 } else { point.errors as f64 / point.requests as f64 },
-                    "upstream_timeouts": 0,
-                    "retries": 0,
+                    "upstream_timeouts": state.runtime.retry_timeout_minute(point.timestamp).1,
+                    "retries": state.runtime.retry_timeout_minute(point.timestamp).0,
                 })
             })
             .collect::<Vec<_>>()
@@ -8456,8 +8548,15 @@ async fn monitor_metrics(
             "top_apis": top_apis,
             "top_users": top_users,
             "unique_users": unique_users,
-            "total_upstream_timeouts": 0,
-            "total_retries": 0,
+            // Interval totals over the selected minutes, matching total_requests.
+            "total_upstream_timeouts": selected
+                .iter()
+                .map(|point| state.runtime.retry_timeout_minute(point.timestamp).1)
+                .sum::<u64>(),
+            "total_retries": selected
+                .iter()
+                .map(|point| state.runtime.retry_timeout_minute(point.timestamp).0)
+                .sum::<u64>(),
             "total_bytes_in": state.runtime.total_bytes_in.load(std::sync::atomic::Ordering::Relaxed),
             "total_bytes_out": state.runtime.total_bytes_out.load(std::sync::atomic::Ordering::Relaxed)
         }),
@@ -8507,7 +8606,13 @@ async fn monitor_report(
     log_query.insert("end_time".to_owned(), end_time_str);
     // Python pages through up to 100 * 1000 = 100,000 log-service results;
     // read_log_records already bounds total bytes read via MAX_LOG_EXPORT_BYTES.
-    let logs = read_log_records(&directory, &log_query, 100_000).unwrap_or_default();
+    let logs = match read_log_records(&directory, &log_query, 100_000) {
+        Ok(logs) => logs,
+        Err(_) => {
+            tracing::warn!("report log read failed; using retained metric buckets");
+            Vec::new()
+        }
+    };
 
     let mut total = 0u64;
     let mut errors = 0u64;
@@ -8580,11 +8685,9 @@ async fn monitor_report(
             .iter()
             .map(|point| point.latency_ms * point.requests as f64)
             .sum();
-        for (status, count) in analytics.get_status_distribution() {
-            if let Ok(code) = status.parse::<u16>() {
-                *status_counts.entry(code).or_default() += count;
-            }
-        }
+        // Minute buckets carry no status breakdown, and the global status
+        // distribution spans all time, so it cannot describe this range: the
+        // fallback leaves status counts empty rather than report other periods.
         for entry in analytics.get_top_apis_in_range(
             start_ts.max(0) as u64,
             end_ts.max(0) as u64,
@@ -9532,7 +9635,7 @@ async fn config_export(
             return success(
                 StatusCode::OK,
                 json!({
-                    "api": strip_internal(api),
+                    "api": public_api(api),
                     "endpoints": endpoints
                 }),
                 request_id,
@@ -9597,8 +9700,13 @@ async fn config_export(
         } else {
             json!({})
         };
+        let project = if collection == "apis" {
+            public_api
+        } else {
+            strip_internal
+        };
         let values = match storage.find_many(collection, &filter).await {
-            Ok(values) => values.into_iter().map(strip_internal).collect::<Vec<_>>(),
+            Ok(values) => values.into_iter().map(project).collect::<Vec<_>>(),
             Err(_) => return unexpected(request_id),
         };
         audit::config_export(username, only);
@@ -9606,8 +9714,13 @@ async fn config_export(
     }
     let mut output = Map::new();
     for collection in ["apis", "endpoints", "roles", "groups", "routings"] {
+        let project = if collection == "apis" {
+            public_api
+        } else {
+            strip_internal
+        };
         let values = match storage.find_many(collection, &json!({})).await {
-            Ok(values) => values.into_iter().map(strip_internal).collect::<Vec<_>>(),
+            Ok(values) => values.into_iter().map(project).collect::<Vec<_>>(),
             Err(_) => return unexpected(request_id),
         };
         output.insert(collection.to_owned(), json!(values));
@@ -9733,8 +9846,8 @@ async fn config_upsert(
     );
     let mut value = Value::Object(document.clone());
     strip_mongo_id(&mut value);
-    if collection == "endpoints" {
-        if let Some(api) = storage
+    if collection == "endpoints"
+        && let Some(api) = storage
             .find_one(
                 "apis",
                 &json!({
@@ -9743,15 +9856,26 @@ async fn config_upsert(
                 }),
             )
             .await?
-            && let Some(api_id) = api.get("api_id")
-        {
-            value["api_id"] = api_id.clone();
-        }
-        if value.get("endpoint_id").is_none() {
-            value["endpoint_id"] = json!(Uuid::new_v4().to_string());
-        }
+        && let Some(api_id) = api.get("api_id")
+    {
+        value["api_id"] = api_id.clone();
     }
     let existing = storage.find_one(collection, &filter).await?;
+    if collection == "endpoints" && value.get("endpoint_id").is_none() {
+        // Re-importing an endpoint keeps its identity, so validation rules
+        // keyed by endpoint_id stay attached. Only a new endpoint gets an ID.
+        value["endpoint_id"] = existing
+            .as_ref()
+            .and_then(|endpoint| endpoint.get("endpoint_id"))
+            .filter(|id| !id.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!(Uuid::new_v4().to_string()));
+    }
+    if collection == "apis"
+        && let Some(existing) = existing.as_ref()
+    {
+        carry_ws_security_password(&mut value, existing);
+    }
     if collection == "apis" {
         if existing.is_none() {
             if value.get("api_id").is_none() {
@@ -14785,9 +14909,61 @@ fn paginate_apis(mut items: Vec<Value>, query: &HashMap<String, String>) -> Valu
     json!({"apis": apis, "page": page, "page_size": page_size, "has_next": start.saturating_add(page_size) < total, "total": total})
 }
 
+/// Finite ceiling for platform routes exempt from the configured body limit.
+const PLATFORM_EXEMPT_BODY_CAP: usize = 1024 * 1024;
+
+/// bcrypt is deliberately CPU-expensive; run it on the blocking pool so
+/// concurrent sign-ins cannot stall the async workers serving proxy traffic.
+async fn hash_password_off_runtime(password: &str) -> Result<String, ()> {
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || bcrypt::hash(password, bcrypt::DEFAULT_COST))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
+async fn verify_password_off_runtime(password: &str, hash: String) -> bool {
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
+        .await
+        .unwrap_or(false)
+}
+
 fn strip_internal(mut value: Value) -> Value {
     strip_mongo_id(&mut value);
     value
+}
+
+/// Shareable API projection for listings and exports: the SOAP WS-Security
+/// password is a credential and is omitted. Everything else is unchanged.
+fn public_api(value: Value) -> Value {
+    let mut value = strip_internal(value);
+    if let Some(security) = value
+        .get_mut("api_ws_security")
+        .and_then(Value::as_object_mut)
+    {
+        security.remove("password");
+    }
+    value
+}
+
+/// An incoming WS-Security block without a password (e.g. a redacted export
+/// re-imported) keeps the stored password instead of erasing it.
+fn carry_ws_security_password(incoming: &mut Value, existing: &Value) {
+    let Some(password) = existing
+        .get("api_ws_security")
+        .and_then(|security| security.get("password"))
+        .filter(|password| !password.is_null())
+    else {
+        return;
+    };
+    if let Some(security) = incoming
+        .get_mut("api_ws_security")
+        .and_then(Value::as_object_mut)
+        && !security.contains_key("password")
+    {
+        security.insert("password".to_owned(), password.clone());
+    }
 }
 
 fn public_user(mut value: Value) -> Value {
@@ -15148,6 +15324,28 @@ mod tests {
         let empty = analytics_percentiles(&[]);
         assert_eq!(empty["p50"], json!(0.0));
         assert_eq!(empty["min"], json!(0.0));
+    }
+
+    #[test]
+    fn shareable_api_projection_omits_soap_password_and_reimport_keeps_it() {
+        let stored = json!({
+            "_id": "x", "api_name": "soap", "api_version": "v1",
+            "api_ws_security": {"username": "svc", "password": "s3cret", "add_nonce": true}
+        });
+        let exported = public_api(stored.clone());
+        assert!(exported.get("_id").is_none());
+        assert_eq!(
+            exported["api_ws_security"],
+            json!({"username": "svc", "add_nonce": true})
+        );
+
+        let mut reimported = exported.clone();
+        carry_ws_security_password(&mut reimported, &stored);
+        assert_eq!(reimported["api_ws_security"]["password"], json!("s3cret"));
+
+        let mut rotated = json!({"api_ws_security": {"username": "svc", "password": "new"}});
+        carry_ws_security_password(&mut rotated, &stored);
+        assert_eq!(rotated["api_ws_security"]["password"], json!("new"));
     }
 
     #[test]

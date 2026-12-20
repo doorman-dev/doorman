@@ -13,8 +13,9 @@ import {
   isUserActive
 } from '@/utils/auth'
 import { fetchJson } from '@/utils/http'
-import { postJson } from '@/utils/api'
+import { postJson, clearPaginatedCache } from '@/utils/api'
 import { SERVER_URL } from '@/utils/config'
+import toast from 'react-hot-toast'
 
 const DEBUG = process.env.NODE_ENV !== 'production'
 
@@ -43,10 +44,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     logsEnabled: false
   })
   const isAuthenticatedRef = useRef(false)
+  // Bumped on logout so auth checks/refreshes started earlier cannot publish
+  // a signed-in state after the user signed out.
+  const authGenerationRef = useRef(0)
+  const loggingOutRef = useRef(false)
   const router = useRouter()
 
   const checkAuth = async () => {
     if (DEBUG) console.log('=== AUTH CONTEXT DEBUG ===')
+    if (loggingOutRef.current) return
+    const generation = authGenerationRef.current
+    const isCurrent = () => generation === authGenerationRef.current && !loggingOutRef.current
     try {
       await fetchJson(`${SERVER_URL}/platform/authorization/status`)
       const features: any = await fetchJson(`${SERVER_URL}/api/features`).catch(() => ({ logs_enabled: true }))
@@ -64,6 +72,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       } catch { }
 
+      if (!isCurrent()) return
       setAuthState({
         isAuthenticated: true,
         authResolved: true,
@@ -74,6 +83,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
     } catch (error) {
       if (DEBUG) console.warn('AuthContext - Not authenticated or status check failed:', error)
+      if (!isCurrent()) return
       setAuthState({
         isAuthenticated: false,
         authResolved: true,
@@ -86,6 +96,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const refreshAuth = async () => {
+    if (loggingOutRef.current) return
     try {
       await postJson(`${SERVER_URL}/platform/authorization/refresh`, {})
       await checkAuth()
@@ -95,10 +106,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const logout = async () => {
-    try {
-      await postJson(`${SERVER_URL}/platform/authorization/invalidate`, {})
-    } catch (e) {
-      if (DEBUG) console.warn('Logout invalidate failed (continuing):', e)
+    if (loggingOutRef.current) return
+    loggingOutRef.current = true
+    authGenerationRef.current += 1
+    // The session cookie is HttpOnly, so only the server can end it. An
+    // auth-class rejection means the session is already gone; anything else
+    // (network/server failure) leaves the session possibly usable, so keep the
+    // user signed in and let them retry instead of pretending it worked.
+    let confirmed = false
+    let lastError: any = null
+    for (let attempt = 0; attempt < 2 && !confirmed; attempt++) {
+      try {
+        await postJson(`${SERVER_URL}/platform/authorization/invalidate`, {})
+        confirmed = true
+      } catch (e: any) {
+        lastError = e
+        if (e?.status === 401 || e?.status === 403) confirmed = true
+      }
+    }
+    if (!confirmed) {
+      if (DEBUG) console.warn('Logout invalidate failed:', lastError)
+      loggingOutRef.current = false
+      toast.error('Sign-out could not be confirmed with the server. Please try Log out again.')
+      return
     }
     try {
       // Clear any local/session storage and best-effort cookie removal (preserve theme)
@@ -106,6 +136,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       localStorage.clear()
       if (theme) localStorage.setItem('theme', theme)
       sessionStorage.clear()
+      clearPaginatedCache()
       document.cookie = 'access_token_cookie=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;'
     } catch { }
     setAuthState({
@@ -116,6 +147,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       permissions: null,
       logsEnabled: false
     })
+    loggingOutRef.current = false
     router.push('/login')
   }
 

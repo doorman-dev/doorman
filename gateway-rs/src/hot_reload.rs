@@ -46,7 +46,11 @@ pub struct HttpRuntimeSettings {
 
 impl HotReloadConfig {
     pub fn from_env() -> Self {
-        Self::new(env::var_os("DOORMAN_CONFIG_FILE").map(PathBuf::from))
+        Self::new(
+            env::var_os("DOORMAN_CONFIG_FILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+        )
     }
 
     pub fn new(config_file: Option<PathBuf>) -> Self {
@@ -54,7 +58,9 @@ impl HotReloadConfig {
             config_file,
             values: RwLock::new(BTreeMap::new()),
         };
-        if let Err(error) = manager.reload() {
+        // At startup there is no last-known file configuration to protect, so a
+        // configured-but-absent file still yields the environment-only map.
+        if let Err(error) = manager.load(true) {
             tracing::warn!(error = %error, "initial hot-reload configuration could not be loaded");
         }
         manager
@@ -63,13 +69,31 @@ impl HotReloadConfig {
     /// Validate and atomically publish the next configuration. HTTP gateway
     /// timeout and retry settings apply on subsequent requests; other values
     /// remain inspection-only until restart.
+    ///
+    /// When a configuration file path is configured but the file is missing
+    /// (for example during a mount outage or a non-atomic replacement), the
+    /// reload fails and the last valid settings stay in effect.
     pub fn reload(&self) -> Result<(), String> {
+        self.load(false)
+    }
+
+    fn load(&self, allow_missing_file: bool) -> Result<(), String> {
         let mut loaded = BTreeMap::new();
-        if let Some(path) = self.config_file.as_deref()
-            && path.exists()
-        {
-            let file_values = load_file(path)?;
-            loaded.extend(file_values);
+        if let Some(path) = self.config_file.as_deref() {
+            if path.exists() {
+                let file_values = load_file(path)?;
+                loaded.extend(file_values);
+            } else if allow_missing_file {
+                tracing::warn!(
+                    path = %path.display(),
+                    "configured hot-reload file does not exist; using environment settings only"
+                );
+            } else {
+                return Err(format!(
+                    "configured config file {} is missing; keeping last valid settings",
+                    path.display()
+                ));
+            }
         }
         for key in RELOADABLE_KEYS {
             if let Ok(value) = env::var(key) {
@@ -286,6 +310,32 @@ mod tests {
         config.reload().unwrap();
         assert_eq!(config.get_bool("RETRY_ENABLED"), Some(false));
         assert_eq!(config.get_u64("GATEWAY_TIMEOUT"), None);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn reload_with_missing_configured_file_retains_last_valid_settings() {
+        let directory =
+            std::env::temp_dir().join(format!("doorman-hot-config-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.json");
+        fs::write(
+            &path,
+            r#"{"gateway":{"timeout":"7"},"retry":{"max_attempts":"3"}}"#,
+        )
+        .unwrap();
+        let config = HotReloadConfig::new(Some(path.clone()));
+        let previous = config.dump();
+        assert_eq!(config.get_u64("GATEWAY_TIMEOUT"), Some(7));
+
+        fs::remove_file(&path).unwrap();
+        assert!(config.reload().is_err());
+        assert_eq!(config.dump(), previous);
+        assert_eq!(config.http_settings().timeout_seconds, Some(7));
+
+        // Startup with a configured but absent file stays usable (env only).
+        let fresh = HotReloadConfig::new(Some(path));
+        assert_eq!(fresh.get_u64("GATEWAY_TIMEOUT"), None);
         fs::remove_dir_all(directory).unwrap();
     }
 

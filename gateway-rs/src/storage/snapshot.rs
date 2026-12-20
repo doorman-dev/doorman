@@ -119,10 +119,45 @@ async fn dump_with_key(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, blob)?;
-    fs::rename(&temporary, &path)?;
-    Ok(path)
+    // Each writer (autosave, signal, manual dump) gets its own temporary file,
+    // so concurrent captures within the same second never share or clobber it.
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
+    if let Err(error) = fs::write(&temporary, blob) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    let published = publish_unique(&temporary, &path);
+    let _ = fs::remove_file(&temporary);
+    Ok(published?)
+}
+
+/// Publish a complete temporary file under `path`, or `path` with a numeric
+/// suffix when another capture already claimed that name. `hard_link` is an
+/// atomic no-clobber publish, so a reported path always names this complete
+/// snapshot and never replaces an earlier one.
+fn publish_unique(temporary: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let (directory, stem) = (
+        path.parent().unwrap_or_else(|| Path::new(".")),
+        path.file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("memory_dump"),
+    );
+    for attempt in 0..1000u32 {
+        let candidate = if attempt == 0 {
+            path.to_path_buf()
+        } else {
+            directory.join(format!("{stem}-{attempt}.bin"))
+        };
+        match fs::hard_link(temporary, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free snapshot filename",
+    ))
 }
 
 fn encrypt_blob(plaintext: &[u8], key_material: &str) -> Result<Vec<u8>, SnapshotError> {
@@ -346,24 +381,47 @@ fn resolve_restore_path(path_hint: Option<&str>) -> Result<Option<PathBuf>, Snap
             .filter(|value| !value.trim().is_empty())
             .map(Path::new),
         &default_path(),
-    ))
+    )?)
 }
 
-fn find_latest_dump(path_hint: Option<&Path>, configured_default: &Path) -> Option<PathBuf> {
+fn find_latest_dump(
+    path_hint: Option<&Path>,
+    configured_default: &Path,
+) -> std::io::Result<Option<PathBuf>> {
     let (directory, stem) = directory_and_stem(path_hint.unwrap_or(configured_default));
-    if let Some(path) = newest_bin(&directory, Some(&stem)) {
-        return Some(path);
+    if let Some(path) = newest_bin(&directory, Some(&stem))? {
+        return Ok(Some(path));
     }
     let (directory, stem) = directory_and_stem(configured_default);
-    newest_bin(&directory, Some(&stem)).or_else(|| newest_bin(&directory, None))
+    if let Some(path) = newest_bin(&directory, Some(&stem))? {
+        return Ok(Some(path));
+    }
+    newest_bin(&directory, None)
 }
 
-fn newest_bin(directory: &Path, stem: Option<&str>) -> Option<PathBuf> {
-    let mut files = fs::read_dir(directory)
-        .ok()
+/// Only a missing directory means "no snapshot yet". Permission, traversal
+/// and I/O errors are reported (naming the directory) so an unreadable backup
+/// mount is never mistaken for a first deployment.
+fn newest_bin(directory: &Path, stem: Option<&str>) -> std::io::Result<Option<PathBuf>> {
+    let with_directory = |error: std::io::Error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot read snapshot directory {}: {error}",
+                directory.display()
+            ),
+        )
+    };
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(with_directory(error)),
+    };
+    let entries = entries
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(with_directory)?;
+    let mut files = entries
         .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             entry
@@ -375,7 +433,7 @@ fn newest_bin(directory: &Path, stem: Option<&str>) -> Option<PathBuf> {
         })
         .collect::<Vec<_>>();
     files.sort_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok());
-    files.pop().map(|entry| entry.path())
+    Ok(files.pop().map(|entry| entry.path()))
 }
 
 fn timestamp_iso() -> String {
@@ -401,6 +459,50 @@ fn timestamp_compact() -> String {
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    // Existing discovery tests assert on the successful lookup result.
+    fn find_latest_dump(path_hint: Option<&Path>, configured_default: &Path) -> Option<PathBuf> {
+        super::find_latest_dump(path_hint, configured_default).unwrap()
+    }
+
+    #[test]
+    fn missing_snapshot_directory_is_a_first_run() {
+        let directory = TestDirectory::new();
+        let missing = directory.0.join("absent").join("memory_dump.bin");
+        assert_eq!(super::find_latest_dump(None, &missing).unwrap(), None);
+    }
+
+    #[test]
+    fn unreadable_snapshot_directory_is_an_error_not_a_first_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TestDirectory::new();
+        directory.file("memory_dump-20260101T000000Z.bin", 1);
+        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = fs::read_dir(&directory.0).is_ok(); // e.g. running as root
+        let result = super::find_latest_dump(None, &directory.0.join("memory_dump.bin"));
+        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable_anyway {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("cannot read snapshot directory"));
+        }
+    }
+
+    #[test]
+    fn same_second_publications_never_overwrite_each_other() {
+        let directory = TestDirectory::new();
+        let target = directory.0.join("memory_dump-20260101T000000Z.bin");
+        let first = directory.0.join("first.tmp");
+        let second = directory.0.join("second.tmp");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let first_path = publish_unique(&first, &target).unwrap();
+        let second_path = publish_unique(&second, &target).unwrap();
+        assert_ne!(first_path, second_path);
+        assert_eq!(fs::read(&first_path).unwrap(), b"first");
+        assert_eq!(fs::read(&second_path).unwrap(), b"second");
+        assert!(second_path.to_string_lossy().ends_with(".bin"));
+    }
 
     struct TestDirectory(PathBuf);
 

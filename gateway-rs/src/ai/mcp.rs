@@ -539,6 +539,8 @@ pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 pub struct SseRewriter {
     buffer: Vec<u8>,
+    /// Buffer offset already searched for an event end (resume point).
+    scanned: usize,
     pub overflowed: bool,
 }
 
@@ -572,21 +574,38 @@ impl SseRewriter {
             return (output, outcomes);
         }
         self.buffer.extend_from_slice(chunk);
-        while let Some((end, sep)) = event_end(&self.buffer) {
-            let event: Vec<u8> = self.buffer.drain(..end + sep).collect();
-            let (body, separator) = event.split_at(end);
+        // The limit applies to every event, complete or not, so the outcome
+        // does not depend on where the network split the stream. Searching
+        // resumes where the last push stopped (less a separator's length).
+        let mut start = 0;
+        let mut from = self.scanned;
+        while let Some((relative_end, sep)) = event_end(&self.buffer[from..]) {
+            let end = from + relative_end;
+            if end - start > MAX_SSE_EVENT_BYTES {
+                self.overflowed = true;
+                self.buffer.clear();
+                self.scanned = 0;
+                return (output, outcomes);
+            }
+            let (body, separator) = (&self.buffer[start..end], &self.buffer[end..end + sep]);
             output.extend(rewrite_event(body, tracked, policy, &mut outcomes));
             output.extend_from_slice(separator);
+            start = end + sep;
+            from = start;
         }
+        self.buffer.drain(..start);
+        self.scanned = self.buffer.len().saturating_sub(2);
         if self.buffer.len() > MAX_SSE_EVENT_BYTES {
             self.overflowed = true;
             self.buffer.clear();
+            self.scanned = 0;
         }
         (output, outcomes)
     }
 
     /// Bytes left at the end of the stream (an unterminated last event).
     pub fn finish(&mut self) -> Vec<u8> {
+        self.scanned = 0;
         std::mem::take(&mut self.buffer)
     }
 }
@@ -946,6 +965,38 @@ mod tests {
         assert!(output.contains("id: e2\ndata: "));
         assert!(output.contains("\"tools\":[{\"name\":\"a\"}]"), "{output}");
         assert!(output.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn sse_event_limit_does_not_depend_on_chunk_boundaries() {
+        let tools = vec!["a".to_owned()];
+        let policy = policy(&tools);
+        let Verdict::Forward(tracked) = inspect(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            &policy,
+        ) else {
+            panic!("expected forward");
+        };
+        let mut big = b"data: ".to_vec();
+        big.resize(MAX_SSE_EVENT_BYTES + 16, b'x');
+        big.extend_from_slice(b"\n\n");
+        // Whole event in one chunk (terminator included) and split delivery.
+        let mut whole = SseRewriter::default();
+        whole.push(&big, &tracked, &policy);
+        assert!(whole.overflowed);
+        let mut split = SseRewriter::default();
+        let (head, tail) = big.split_at(MAX_SSE_EVENT_BYTES / 2);
+        split.push(head, &tracked, &policy);
+        split.push(tail, &tracked, &policy);
+        assert!(split.overflowed);
+        // Separators split across pushes are still found.
+        let mut rewriter = SseRewriter::default();
+        let mut output = Vec::new();
+        for chunk in [&b"data: 1\r"[..], b"\n\r", b"\ndata: 2\n", b"\n"] {
+            output.extend(rewriter.push(chunk, &tracked, &policy).0);
+        }
+        assert_eq!(output, b"data: 1\r\n\r\ndata: 2\n\n");
+        assert!(!rewriter.overflowed);
     }
 
     #[tokio::test]

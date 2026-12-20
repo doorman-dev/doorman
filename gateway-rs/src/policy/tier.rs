@@ -156,7 +156,8 @@ pub fn ai_monthly_allowances(
     let Some(limits) = effective_limits(documents, username, now_seconds) else {
         return Vec::new();
     };
-    let tier_id = user_tier_id(documents, username).unwrap_or_else(|| "override".to_owned());
+    let tier_id = effective_tier_id(documents, username, now_seconds)
+        .unwrap_or_else(|| "override".to_owned());
     let tier_name = documents
         .tiers
         .iter()
@@ -199,6 +200,44 @@ pub fn user_tier_id(documents: &PolicyDocuments, username: &str) -> Option<Strin
         .iter()
         .find(|value| string_field(value, "user_id") == Some(username))
         .and_then(|value| string_field(value, "tier_id"))
+        .or_else(|| {
+            documents
+                .tiers
+                .iter()
+                .find(|value| bool_field_default(value, "is_default", false))
+                .and_then(|value| string_field(value, "tier_id"))
+        })
+        .map(str::to_owned)
+}
+
+/// The tier whose limits apply to the user at `now_seconds`, resolved the
+/// same way as [`effective_limits`]: an override assignment keeps its tier id;
+/// otherwise a scheduled or expired assignment falls back to the default tier.
+pub fn effective_tier_id(
+    documents: &PolicyDocuments,
+    username: &str,
+    now_seconds: u64,
+) -> Option<String> {
+    let assignment = documents
+        .tier_assignments
+        .iter()
+        .find(|value| string_field(value, "user_id") == Some(username));
+    if let Some(assignment) = assignment
+        && assignment
+            .get("override_limits")
+            .is_some_and(Value::is_object)
+    {
+        return string_field(assignment, "tier_id").map(str::to_owned);
+    }
+    assignment
+        .filter(|value| assignment_is_effective(value, now_seconds))
+        .and_then(|value| string_field(value, "tier_id"))
+        .filter(|tier_id| {
+            documents
+                .tiers
+                .iter()
+                .any(|value| string_field(value, "tier_id") == Some(*tier_id))
+        })
         .or_else(|| {
             documents
                 .tiers
