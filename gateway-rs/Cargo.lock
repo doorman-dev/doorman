@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "doorman-gateway"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "aes-gcm",
  "axum",
