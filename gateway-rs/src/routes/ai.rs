@@ -6,7 +6,7 @@
 
 use std::{
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, OnceLock, atomic::Ordering},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -293,7 +293,7 @@ async fn cache_hit_response(
                 ctx.prompt_log = None;
                 ctx.cache_saved = None;
                 ctx.status = StatusCode::BAD_REQUEST.as_u16();
-                tokio::spawn(record_usage(
+                crate::ai::usage::spawn_usage_write(record_usage(
                     ctx,
                     AiUsage::default(),
                     Some(CostResult::default()),
@@ -382,7 +382,7 @@ async fn cache_hit_response(
             CostResult::default(),
         )));
     }
-    tokio::spawn(record_usage(
+    crate::ai::usage::spawn_usage_write(record_usage(
         ctx,
         AiUsage::default(),
         Some(CostResult::default()),
@@ -729,9 +729,13 @@ async fn execute_ai_inner(
             .and_then(Value::as_str)
             .map(str::to_owned)
     });
-    let user_tier = username
-        .as_deref()
-        .and_then(|username| crate::policy::tier::user_tier_id(documents, username));
+    let user_tier = username.as_deref().and_then(|username| {
+        crate::policy::tier::effective_tier_id(
+            documents,
+            username,
+            time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64,
+        )
+    });
 
     // Provider credential (C1): the tenant's own credit definition, never a default.
     let credential_group = config
@@ -1217,10 +1221,7 @@ async fn execute_ai_inner(
             match outcome {
                 Err(_) => {
                     record_failure(&state.runtime.circuits, &circuit_key);
-                    state
-                        .runtime
-                        .upstream_timeouts_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.runtime.note_upstream_timeout();
                     if has_next {
                         move_on("first-byte timeout", failover::ERROR_COOL_DOWN);
                         fallbacks += 1;
@@ -1236,7 +1237,7 @@ async fn execute_ai_inner(
                     if matches!(response.status().as_u16(), 502..=504) && attempt < attempts =>
                 {
                     record_failure(&state.runtime.circuits, &circuit_key);
-                    state.runtime.retries_total.fetch_add(1, Ordering::Relaxed);
+                    state.runtime.note_retry();
                     retry_backoff(attempt).await;
                 }
                 Ok(Ok(response)) if has_next && matches!(response.status().as_u16(), 502..=504) => {
@@ -1252,7 +1253,7 @@ async fn execute_ai_inner(
                 }
                 Ok(Err(error)) if error.is_connect() && attempt < attempts => {
                     record_failure(&state.runtime.circuits, &circuit_key);
-                    state.runtime.retries_total.fetch_add(1, Ordering::Relaxed);
+                    state.runtime.note_retry();
                     retry_backoff(attempt).await;
                 }
                 Ok(Err(_)) if has_next => {
@@ -1473,7 +1474,7 @@ async fn execute_ai_inner(
                     .extract_usage(&info, json)
                     .unwrap_or_else(|| estimate_usage(request_bytes, ctx.response_bytes));
                 ctx.prompt_log = None;
-                tokio::spawn(record_usage(ctx, usage, None));
+                crate::ai::usage::spawn_usage_write(record_usage(ctx, usage, None));
                 return Ok(guardrail_block_response(&guardrail));
             }
             if !outcome.redactions.is_empty() {
@@ -1525,7 +1526,7 @@ async fn execute_ai_inner(
         } else {
             Default::default()
         };
-        tokio::spawn(record_usage(ctx, usage, Some(cost)));
+        crate::ai::usage::spawn_usage_write(record_usage(ctx, usage, Some(cost)));
     }
     Ok(response)
 }

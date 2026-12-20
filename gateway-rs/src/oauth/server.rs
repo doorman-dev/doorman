@@ -678,13 +678,20 @@ pub async fn token(State(state): State<AppState>, Form(form): Form<TokenForm>) -
             let connection_filter = json!({"connection_id": record["connection_id"]});
             if record["used"].as_bool() == Some(true) {
                 // A rotated refresh token came back: assume it leaked.
-                let _ = storage
+                let revoked = storage
                     .update_one(
                         "oauth_connections",
                         &connection_filter,
                         &json!({"revoked": true}),
                     )
                     .await;
+                if revoked.is_err() {
+                    tracing::error!(
+                        client_id,
+                        "OAuth refresh token reused; connection revocation failed"
+                    );
+                    return invalid_grant("Refresh token already used");
+                }
                 tracing::warn!(client_id, "OAuth refresh token reused; connection revoked");
                 return invalid_grant("Refresh token already used; the connection was revoked");
             }
@@ -748,18 +755,28 @@ pub async fn revoke(State(state): State<AppState>, Form(form): Form<RevokeForm>)
     if config().issuer().is_none() {
         return not_enabled();
     }
-    if let (Some(storage), Some(token)) = (state.storage.as_deref(), form.token.as_deref())
-        && let Ok(Some(record)) = storage
+    if let (Some(storage), Some(token)) = (state.storage.as_deref(), form.token.as_deref()) {
+        // Unknown tokens stay an opaque 200; an infrastructure failure is a 503
+        // (RFC 7009 section 2.2.1) so the client does not assume revocation.
+        let record = match storage
             .find_one("oauth_tokens", &json!({"token_hash": hash_key(token)}))
             .await
-    {
-        let _ = storage
-            .update_one(
-                "oauth_connections",
-                &json!({"connection_id": record["connection_id"]}),
-                &json!({"revoked": true}),
-            )
-            .await;
+        {
+            Ok(record) => record,
+            Err(_) => return cors(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        };
+        if let Some(record) = record
+            && storage
+                .update_one(
+                    "oauth_connections",
+                    &json!({"connection_id": record["connection_id"]}),
+                    &json!({"revoked": true}),
+                )
+                .await
+                .is_err()
+        {
+            return cors(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
     }
     cors(StatusCode::OK.into_response())
 }
@@ -857,9 +874,11 @@ pub async fn resolve_access_token(
 }
 
 /// Ends every connection a user has (user deleted, or an admin request).
-pub async fn revoke_user(storage: Option<&SharedStorage>, username: &str) -> u64 {
+/// `Ok(n)` counts confirmed updates; `Err(())` means at least one live
+/// connection could not be confirmed revoked (lookup or write failure).
+pub async fn revoke_user(storage: Option<&SharedStorage>, username: &str) -> Result<u64, ()> {
     let Some(storage) = storage else {
-        return 0;
+        return Ok(0);
     };
     let Ok(connections) = storage
         .find_many(
@@ -869,23 +888,30 @@ pub async fn revoke_user(storage: Option<&SharedStorage>, username: &str) -> u64
         .await
     else {
         tracing::error!("could not load OAuth connections to revoke");
-        return 0;
+        return Err(());
     };
     let mut revoked = 0;
+    let mut failed = false;
     for connection in connections {
-        if storage
+        match storage
             .update_one(
                 "oauth_connections",
                 &json!({"connection_id": connection["connection_id"]}),
                 &json!({"revoked": true}),
             )
             .await
-            .is_ok()
         {
-            revoked += 1;
+            Ok(Some(_)) => revoked += 1,
+            // Removed concurrently: nothing left to revoke.
+            Ok(None) => {}
+            Err(_) => failed = true,
         }
     }
-    revoked
+    if failed {
+        tracing::error!("could not revoke every OAuth connection for a user");
+        return Err(());
+    }
+    Ok(revoked)
 }
 
 pub(crate) fn connection_summary(connection: &Value) -> Value {

@@ -57,6 +57,10 @@ use crate::{
 pub static USAGE_RECORD_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 const PRICE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// After a failed `ai_pricing` read, how soon the next lookup retries.
+const PRICE_RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
+/// Failed `ai_pricing` refreshes (served the last loaded table instead).
+pub static PRICE_REFRESH_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 /// Price tables keyed by storage instance (one per gateway in production).
 type CachedPrices = std::collections::HashMap<u64, (Instant, Arc<PriceTable>)>;
@@ -79,20 +83,35 @@ pub async fn price_table(storage: Option<&SharedStorage>) -> Arc<PriceTable> {
     // A per-storage id, not its address: a freed storage's address can be
     // reused by a new one, which would then see stale prices.
     let cache_key = storage.map_or(0, SharedStorage::instance_id);
+    let mut last_good: Option<Arc<PriceTable>> = None;
     if let Ok(cache) = price_cache().read()
         && let Some((loaded_at, table)) = cache.get(&cache_key)
-        && loaded_at.elapsed() < PRICE_CACHE_TTL
     {
-        return table.clone();
+        if loaded_at.elapsed() < PRICE_CACHE_TTL {
+            return table.clone();
+        }
+        last_good = Some(table.clone());
     }
     let docs = match storage {
-        Some(storage) => storage
-            .find_many("ai_pricing", &json!({}))
-            .await
-            .unwrap_or_else(|error| {
-                tracing::error!(%error, "failed to load AI pricing");
-                Vec::new()
-            }),
+        Some(storage) => match storage.find_many("ai_pricing", &json!({})).await {
+            Ok(docs) => docs,
+            Err(error) => {
+                // A failed read is not an empty table: keep charging at the
+                // last loaded (negotiated) rates and retry soon. Only a cold
+                // start with no prior table falls back to built-in prices.
+                PRICE_REFRESH_FAILURES.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(%error, "failed to load AI pricing; keeping last loaded table");
+                let table =
+                    last_good.unwrap_or_else(|| Arc::new(PriceTable::empty().with_builtin()));
+                let retry_at = Instant::now()
+                    .checked_sub(PRICE_CACHE_TTL.saturating_sub(PRICE_RETRY_AFTER_FAILURE))
+                    .unwrap_or_else(Instant::now);
+                if let Ok(mut cache) = price_cache().write() {
+                    cache.insert(cache_key, (retry_at, table.clone()));
+                }
+                return table;
+            }
+        },
         None => Vec::new(),
     };
     let valid: Vec<Value> = docs
@@ -442,12 +461,61 @@ pub async fn record_usage(mut ctx: FinalizeCtx, usage: AiUsage, cost: Option<Cos
 }
 
 fn spawn_record(ctx: FinalizeCtx, usage: AiUsage) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            handle.spawn(record_usage(ctx, usage, None));
-        }
-        Err(_) => tracing::error!("AI usage dropped: no async runtime"),
+    if tokio::runtime::Handle::try_current().is_err() {
+        tracing::error!("AI usage dropped: no async runtime");
+        return;
     }
+    spawn_usage_write(record_usage(ctx, usage, None));
+}
+
+/// Usage writes (rollups, logs, charges) still running after their response.
+static PENDING_USAGE_WRITES: AtomicU64 = AtomicU64::new(0);
+
+fn usage_writes_idle() -> &'static tokio::sync::Notify {
+    static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+struct PendingUsageWrite;
+
+impl Drop for PendingUsageWrite {
+    fn drop(&mut self) {
+        if PENDING_USAGE_WRITES.fetch_sub(1, Ordering::AcqRel) == 1 {
+            usage_writes_idle().notify_waiters();
+        }
+    }
+}
+
+/// Spawns a detached usage write that graceful shutdown waits for
+/// ([`drain_usage_writes`]). The response is never delayed by it.
+pub fn spawn_usage_write<F>(write: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    PENDING_USAGE_WRITES.fetch_add(1, Ordering::AcqRel);
+    let guard = PendingUsageWrite;
+    tokio::spawn(async move {
+        let _guard = guard;
+        write.await;
+    });
+}
+
+/// Waits up to `limit` for outstanding usage writes; returns how many are
+/// still unfinished (0 when fully drained).
+pub async fn drain_usage_writes(limit: Duration) -> u64 {
+    let wait = async {
+        loop {
+            let idle = usage_writes_idle().notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if PENDING_USAGE_WRITES.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            idle.await;
+        }
+    };
+    let _ = tokio::time::timeout(limit, wait).await;
+    PENDING_USAGE_WRITES.load(Ordering::Acquire)
 }
 
 /// Forwards upstream SSE bytes unchanged while feeding a copy to the provider's
@@ -715,9 +783,24 @@ impl Stream for UsageTap {
             Poll::Pending => match this.deadline.as_mut().poll(cx) {
                 Poll::Ready(()) => {
                     tracing::warn!("AI stream idle timeout; ending stream");
+                    // The unified endpoint translates this body; a clean EOF
+                    // would read as a finished reply there, so it gets an
+                    // error it can surface as an incomplete stream. The native
+                    // pass-through keeps its existing end-of-body behaviour.
+                    let unified = this
+                        .ctx
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.unified_model.is_some());
                     this.done = true;
                     this.finalize(false);
-                    Poll::Ready(None)
+                    if unified {
+                        Poll::Ready(Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "AI stream idle timeout",
+                        ))))
+                    } else {
+                        Poll::Ready(None)
+                    }
                 }
                 Poll::Pending => Poll::Pending,
             },

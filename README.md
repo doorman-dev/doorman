@@ -8,56 +8,24 @@
 ![License](https://img.shields.io/badge/license-Apache%202.0-111111)
 ![Last commit](https://img.shields.io/github/last-commit/doorman-dev/doorman?color=111111)
 
-### One gateway for your team's AI and APIs.
+### The AI gateway for teams: keys, budgets and spend in one place.
 
-Give people AI with personal keys and allowances, put your APIs behind one set of
-policies, and see every request and every dollar. In your own infrastructure.
+Give every person their own AI key, set dollar budgets per person, team or tier, see
+spend by person and model, and redact secrets before a prompt leaves your network.
+In your own infrastructure.
 
 [Run the AI demo](#ai-demo-no-provider-key-needed) · [Self-host](#self-hosting) · [doorman.dev](https://doorman.dev) · [Request a pilot](https://doorman.dev/contact.html?interest=pilot)
 
 ![Doorman AI usage dashboard](docs/images/ai-usage.webp)
 
-## What it does
-
-**AI gateway**
-
-- One endpoint for OpenAI, Anthropic, Gemini, Azure OpenAI and any OpenAI-compatible model
-- Personal `dk_` keys for each employee; provider keys never leave the gateway
-- Allowances in dollars, tokens or requests, per person, group, tier or API, that warn, block or switch to a smaller model
-- Backup providers on outages, model allow lists and aliases
-- Guardrails that redact, block or log secrets and personal data in prompts and responses
-- Spend and usage by person, team, model and provider, with your own contract prices
-
-**API gateway**
-
-- REST, SOAP, GraphQL, native gRPC and gRPC-Web behind one set of policies
-- Users, roles, groups, subscriptions, credits, tiers and quotas
-- Rate limits, throttling, bandwidth limits, routing, retries, circuit breaking and schema validation
-- Versioned APIs with deprecation and sunset dates
-- Request logs, analytics, audit trail, and configuration import and export
-
-**Runs where you do**
-
-- One container: a Rust gateway with the dashboard built in
-- In-memory mode with encrypted snapshots for a single node, or MongoDB and Redis for several
-- Multi-arch images (amd64, arm64) with an SBOM and provenance
-
-**Guardrails:** redact or block secrets and personal data before a prompt leaves your network.
-
-![Doorman AI policies](docs/images/ai-policies.webp)
-
-**APIs:** every REST, SOAP, GraphQL and gRPC API behind one set of policies.
-
-![Doorman APIs](docs/images/apis.webp)
-
-## Quick demo
+## Quick start
 
 ```bash
 cp .env.demo .env
 docker compose -f docker-compose.yml -f docker-compose.demo.yml up
 ```
 
-- Dashboard: [http://localhost:3000](http://localhost:3000)
+- Dashboard: [http://localhost:3000](http://localhost:3000). It opens on AI spend, budgets and keys.
 - Gateway and platform API: [http://localhost:3001](http://localhost:3001)
 - Sign in as `demo@doorman.dev` / `DemoPassword123!`
 - Runs in memory, so MongoDB and Redis are not needed
@@ -82,6 +50,35 @@ curl http://127.0.0.1:3001/api/ai/demo-local-llm/v1/v1/chat/completions \
 ```
 
 ![My AI page](docs/images/my-ai.webp)
+
+## What it does
+
+**AI spend control**
+
+- Personal `dk_` keys for each employee; provider keys never leave the gateway
+- Budgets in dollars, tokens or requests, per person, group, tier or API, that warn, block or switch to a smaller model
+- Spend and usage by person, team, model and provider, with your own contract prices
+- Guardrails that redact, block or log secrets and personal data in prompts and responses
+- One endpoint for OpenAI, Anthropic, Gemini, Azure OpenAI and any OpenAI-compatible model
+- Backup providers on outages, model allow lists and aliases
+
+![Doorman AI policies](docs/images/ai-policies.webp)
+
+**Runs where you do**
+
+- One container: a Rust gateway with the dashboard built in
+- In-memory mode with encrypted snapshots for a single node, or MongoDB and Redis for several
+- Multi-arch images (amd64, arm64) with an SBOM and provenance
+
+**API gateway**
+
+- REST, SOAP, GraphQL, native gRPC and gRPC-Web behind one set of policies
+- Users, roles, groups, subscriptions, credits, tiers and quotas
+- Rate limits, throttling, bandwidth limits, routing, retries, circuit breaking and schema validation
+- Versioned APIs with deprecation and sunset dates
+- Request logs, analytics, audit trail, and configuration import and export
+
+![Doorman APIs](docs/images/apis.webp)
 
 ## Self-hosting
 

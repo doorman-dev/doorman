@@ -81,6 +81,49 @@ const RUST_EXTENSION_FIELDS: &[&str] = &[
 const RUST_EXTENSION_STRING_FIELDS: &[&str] = &["api_ai_provider"];
 const RUST_EXTENSION_OBJECT_FIELDS: &[&str] = &["api_ai_config", "api_mcp_config"];
 
+/// Collections the gateway itself stores control-plane, identity, billing and
+/// audit records in. A CRUD API must never be bound to one of these: the data
+/// plane would otherwise read or write protected records directly.
+const INTERNAL_COLLECTIONS: &[&str] = &[
+    "ai_access_keys",
+    "ai_budgets",
+    "ai_guardrails",
+    "ai_pricing",
+    "ai_prompt_logs",
+    "ai_settings",
+    "ai_usage_daily",
+    "apis",
+    "config_snapshots",
+    "credit_defs",
+    "endpoint_validations",
+    "endpoints",
+    "groups",
+    "grpc_proto_uploads",
+    "mcp_tool_logs",
+    "oauth_clients",
+    "oauth_codes",
+    "oauth_connections",
+    "oauth_requests",
+    "oauth_tokens",
+    "rate_limit_rules",
+    "revocations",
+    "roles",
+    "routings",
+    "security_settings",
+    "settings",
+    "subscriptions",
+    "tiers",
+    "tls_profiles",
+    "user_credits",
+    "user_tier_assignments",
+    "users",
+    "vault_entries",
+];
+
+pub fn is_internal_collection(name: &str) -> bool {
+    INTERNAL_COLLECTIONS.contains(&name) || name.starts_with("system.")
+}
+
 pub fn normalize_create_api(payload: &Value) -> Result<Value, Vec<Value>> {
     let mut normalized = normalize_api_fields(payload, false)?;
     // New versions start as a draft or go straight to active; later states are
@@ -269,6 +312,15 @@ fn normalize_api_fields(payload: &Value, update: bool) -> Result<Value, Vec<Valu
 
     if errors.is_empty() {
         validate_credentialed_cors(&output, &mut errors);
+    }
+    if let Some(collection) = output.get("api_crud_collection").and_then(Value::as_str)
+        && is_internal_collection(collection)
+    {
+        errors.push(json!({
+            "loc": ["body", "api_crud_collection"],
+            "msg": "collection is reserved for gateway configuration",
+            "type": "value_error.reserved_collection"
+        }));
     }
     if errors.is_empty() {
         Ok(Value::Object(output))

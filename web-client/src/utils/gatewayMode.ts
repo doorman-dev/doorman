@@ -21,13 +21,8 @@ export function modeForPath(pathname: string, fallback: GatewayMode): GatewayMod
   return fallback
 }
 
-/** Where to land after login: the last mode used, else AI only when every API is an AI API. */
-export async function landingPath(hasAiAdmin: boolean, loadApiTypes: () => Promise<string[]>): Promise<string> {
+/** Where to land after login: the last mode used, else AI for anyone who can see it. */
+export function landingPath(hasAiAdmin: boolean): string {
   if (!hasAiAdmin) return '/dashboard'
-  const mode = storedMode()
-  if (mode) return mode === 'ai' ? '/ai' : '/dashboard'
-  try {
-    const types = await loadApiTypes()
-    return types.length > 0 && types.every(type => type === 'AI') ? '/ai' : '/dashboard'
-  } catch { return '/dashboard' }
+  return storedMode() === 'api' ? '/dashboard' : '/ai'
 }

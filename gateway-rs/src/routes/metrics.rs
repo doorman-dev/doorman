@@ -38,7 +38,13 @@ fn metrics_allowed(request: &Request) -> bool {
     let direct_ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|peer| peer.0.ip());
+        .map(|peer| peer.0.ip())
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<ConnectInfo<crate::tls::TlsConnectionInfo>>()
+                .map(|value| value.0.peer.ip())
+        });
     let client_ip = effective_client_ip(
         request.headers(),
         direct_ip,

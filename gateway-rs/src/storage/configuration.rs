@@ -55,9 +55,6 @@ pub fn merge_import(
                         api.get("api_id").cloned().unwrap_or(Value::Null),
                     );
                 }
-                updates
-                    .entry("endpoint_id")
-                    .or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));
             }
             let documents = current.entry(collection.to_owned()).or_default();
             if let Some(existing) = documents.iter_mut().find(|existing| {
@@ -84,6 +81,13 @@ pub fn merge_import(
                     })?
                     .extend(updates);
             } else {
+                // Only a new endpoint gets a fresh ID; a matched one keeps its
+                // own (extend above leaves it untouched) so validators stay bound.
+                if collection == "endpoints" {
+                    updates
+                        .entry("endpoint_id")
+                        .or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));
+                }
                 if collection == "apis" {
                     updates
                         .entry("api_id")

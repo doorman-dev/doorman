@@ -1,4 +1,4 @@
-# Doorman API Gateway
+# Doorman
 #
 # Memory mode (default): docker compose up -d
 # Shared mode: MEM_OR_EXTERNAL=REDIS docker compose --profile external up -d
@@ -62,7 +62,9 @@ services:
       - backend
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "sh", "-c", "curl -fsS http://localhost:$${PORT:-3001}/platform/monitor/liveness"]
+      # Plain HTTP by default; falls back to HTTPS when DOWNSTREAM_TLS_MODE=native
+      # terminates TLS on the gateway listener (self-signed allowed: loopback only).
+      test: ["CMD", "sh", "-c", "curl -fsS http://localhost:$${PORT:-3001}/platform/monitor/liveness || curl -fsSk https://localhost:$${PORT:-3001}/platform/monitor/liveness"]
       interval: 30s
       timeout: 10s
       retries: 3

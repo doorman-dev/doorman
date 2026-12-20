@@ -57,11 +57,11 @@ pub async fn run_seed(
         .collect::<Vec<_>>();
     let groups = seed_groups(storage, options.groups, &api_keys, &mut rng).await?;
     let users = seed_users(storage, options.users, &roles, &groups, &mut rng).await?;
+    seed_ai(storage, &users, &mut rng).await?;
     seed_endpoints(storage, &apis, options.endpoints, &mut rng).await?;
     let credit_groups = seed_credits(storage, &mut rng).await?;
     seed_user_credits(storage, &users, &credit_groups, &mut rng).await?;
     seed_subscriptions(storage, &users, &api_keys, &mut rng).await?;
-    seed_ai(storage, &users, &mut rng).await?;
     seed_logs(options.logs, &users, &apis, &mut rng)?;
     // Sample .proto files are optional; the container root is read-only.
     if let Err(error) = seed_protos(options.protos, &apis, &mut rng) {
@@ -504,14 +504,19 @@ async fn seed_ai(
         ("demo-vertex/v1", "vertex", "gemini-3.8-flash"),
     ];
     let today = OffsetDateTime::now_utc().date();
+    // Month-to-date spend per user and group, to size the demo allowances below.
+    let mut month_spend: Vec<(String, Vec<String>, u64)> = Vec::new();
     for username in users.iter().take(8) {
         let groups = storage
             .find_one("users", &json!({"username": username}))
             .await?
             .and_then(|user| user.get("groups").cloned())
             .unwrap_or_else(|| json!([]));
+        let mut user_month = 0u64;
         for days_ago in 0..30 {
-            let day = (today - Duration::days(days_ago)).to_string();
+            let date = today - Duration::days(days_ago);
+            let in_month = date.month() == today.month() && date.year() == today.year();
+            let day = date.to_string();
             for (api, provider, model) in models {
                 if rng.random_bool(0.4) {
                     continue;
@@ -524,6 +529,9 @@ async fn seed_ai(
                     ..Default::default()
                 };
                 let cost = prices.cost(provider, model, &usage, OffsetDateTime::now_utc());
+                if in_month {
+                    user_month += cost.cost_nanos;
+                }
                 let errors = u64::from(rng.random_bool(0.05));
                 let as_i64 = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
                 storage
@@ -556,6 +564,128 @@ async fn seed_ai(
                     )
                     .await?;
             }
+        }
+        let group_names = groups
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        month_spend.push((username.clone(), group_names, user_month));
+    }
+    seed_ai_keys(storage, users).await?;
+    seed_ai_allowances(storage, &month_spend).await?;
+    Ok(())
+}
+
+/// One personal AI key per sample user, so the keys pages are not empty. The
+/// plaintext is discarded: these keys are for display and never authenticate.
+async fn seed_ai_keys(
+    storage: &SharedStorage,
+    users: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let created_at =
+        OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?;
+    for username in users.iter().take(8) {
+        if storage
+            .find_one(
+                "ai_access_keys",
+                &json!({"username": username, "name": "Laptop"}),
+            )
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        let key = crate::ai::keys::generate_key();
+        storage
+            .insert_one(
+                "ai_access_keys",
+                json!({"key_id": Uuid::new_v4().to_string(), "username": username, "name": "Laptop",
+                    "key_prefix": crate::ai::keys::key_prefix(&key), "key_hash": crate::ai::keys::hash_key(&key),
+                    "created_at": created_at, "expires_at": null, "last_used_at": null,
+                    "revoked": false, "api_scope": null}),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// A per-person allowance near its limit (the top spender) and a roomier one
+/// for that person's first group. Both only warn, so the demo never blocks.
+async fn seed_ai_allowances(
+    storage: &SharedStorage,
+    month_spend: &[(String, Vec<String>, u64)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MIN_LIMIT: u64 = 1_000_000_000; // $1
+    let Some((username, groups, spent)) = month_spend.iter().max_by_key(|(_, _, spent)| *spent)
+    else {
+        return Ok(());
+    };
+    let mut budgets = vec![
+        json!({"budget_id": "demo-user-ai-spend", "name": format!("{username} monthly AI spend"),
+        "scope": "user", "target": username, "period": "month", "limit_type": "cost",
+        "limit_value": (spent + spent / 7).max(MIN_LIMIT), "action": "warn", "downgrade_model": null,
+        "warn_at_percent": 80, "enabled": true}),
+    ];
+    if let Some(group) = groups.first() {
+        let group_spent: u64 = month_spend
+            .iter()
+            .filter(|(_, member_of, _)| member_of.contains(group))
+            .map(|(_, _, spent)| spent)
+            .sum();
+        budgets.push(json!({"budget_id": "demo-group-ai-spend", "name": format!("{group} monthly AI spend"),
+            "scope": "group", "target": group, "period": "month", "limit_type": "cost",
+            "limit_value": (group_spent * 3).max(MIN_LIMIT), "action": "warn", "downgrade_model": null,
+            "warn_at_percent": 80, "enabled": true}));
+    }
+    let user_budget_spend = *spent;
+    let group_budget_spend = budgets.get(1).map(|_| {
+        let group = &groups[0];
+        month_spend
+            .iter()
+            .filter(|(_, member_of, _)| member_of.contains(group))
+            .map(|(_, _, spent)| spent)
+            .sum::<u64>()
+    });
+    for budget in budgets {
+        if storage
+            .find_one("ai_budgets", &json!({"budget_id": budget["budget_id"]}))
+            .await?
+            .is_none()
+        {
+            storage.insert_one("ai_budgets", budget).await?;
+        }
+    }
+    storage.bump_policy_revision().await?;
+    // Budget bars read live counters, which only real requests fill. Start them
+    // at this month's seeded spend so the demo bars match the usage pages.
+    let total: u64 = month_spend.iter().map(|(_, _, spent)| spent).sum();
+    let now = OffsetDateTime::now_utc();
+    for (budget_id, amount) in [
+        ("demo-monthly-ai-spend", Some(total)),
+        ("demo-user-ai-spend", Some(user_budget_spend)),
+        ("demo-group-ai-spend", group_budget_spend),
+    ] {
+        let (Some(amount), Some(spec)) = (
+            amount.filter(|amount| *amount > 0),
+            storage
+                .find_one("ai_budgets", &json!({"budget_id": budget_id}))
+                .await?
+                .as_ref()
+                .and_then(crate::ai::budgets::BudgetSpec::from_value),
+        ) else {
+            continue;
+        };
+        let key = spec.counter_key(now);
+        if storage.current_counter(&key).await? == 0 {
+            storage
+                .incr_by(&key, amount, crate::ai::budgets::ttl_seconds(&spec.period))
+                .await?;
         }
     }
     Ok(())

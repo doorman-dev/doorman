@@ -3601,8 +3601,30 @@ async fn demo_seed_creates_keyless_ai_apis_and_usage() {
             .await
             .unwrap()
             .len(),
-        1
+        3
     );
+    for (budget_id, scope) in [
+        ("demo-user-ai-spend", "user"),
+        ("demo-group-ai-spend", "group"),
+    ] {
+        let budget = storage
+            .find_one("ai_budgets", &json!({"budget_id": budget_id}))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{budget_id} missing"));
+        assert_eq!(budget["scope"], scope);
+        assert!(budget["limit_value"].as_u64().unwrap() > 0);
+    }
+    let keys = storage
+        .find_many("ai_access_keys", &json!({}))
+        .await
+        .unwrap();
+    assert!(!keys.is_empty(), "demo seeds personal AI keys");
+    assert!(keys.iter().all(|key| {
+        key["key_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64)
+    }));
     let rails = storage
         .find_many("ai_guardrails", &json!({}))
         .await

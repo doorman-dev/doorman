@@ -149,6 +149,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     }
     reload_task.abort();
+    // Finish AI usage writes for already-delivered replies before telemetry
+    // shutdown and the final dump.
+    let unfinished =
+        doorman_gateway::ai::usage::drain_usage_writes(std::time::Duration::from_secs(10)).await;
+    if unfinished > 0 {
+        error!(unfinished, "AI usage writes still pending at shutdown");
+    }
     // Flushing blocks; keep it off the async workers.
     let _ = tokio::task::spawn_blocking(doorman_gateway::observability::otel::shutdown).await;
 

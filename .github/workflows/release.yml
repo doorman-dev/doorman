@@ -109,16 +109,11 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          minor="${VERSION%.*}"
-          tags=(-t "$IMAGE:$VERSION" -t "$IMAGE:$minor")
-          # Pre-releases (3.1.0-rc.1) never move the minor or latest tags.
-          case "$VERSION" in
-            *-*) tags=(-t "$IMAGE:$VERSION") ;;
-            *) tags+=(-t "$IMAGE:latest") ;;
-          esac
+          # Only the immutable version tag is written here. Rolling aliases
+          # (latest, X.Y) are moved by the serialized promote-aliases job.
           sources=()
           for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "${sources[@]}"
           digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest.Digest}}' | tr -d '"')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           docker buildx imagetools inspect "$IMAGE:$VERSION"
@@ -151,3 +146,60 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md" \
             --generate-notes \
             "${prerelease[@]}"
+
+  # Rolling aliases only move forward. One promotion runs at a time across all
+  # release refs, and each run points `latest` at the highest published stable
+  # version and `X.Y` at the highest published stable patch in this release's
+  # minor series, so a backport or a slower older build never moves them back.
+  promote-aliases:
+    needs: [version, publish]
+    if: ${{ !contains(needs.version.outputs.version, '-') }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-promote-aliases
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout tags
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move latest and minor aliases forward
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          minor="${VERSION%.*}"
+          stable=$(git tag --list 'v*.*.*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V -r)
+
+          # Highest version from the list whose image is already published.
+          highest_published() {
+            while IFS= read -r candidate; do
+              [ -n "$candidate" ] || continue
+              if docker buildx imagetools inspect "$IMAGE:$candidate" >/dev/null 2>&1; then
+                echo "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          if target=$(printf '%s\n' "$stable" | highest_published); then
+            echo "latest -> $target"
+            docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$target"
+          fi
+          if target=$(printf '%s\n' "$stable" | grep -E "^${minor//./\\.}\.[0-9]+$" | highest_published); then
+            echo "$minor -> $target"
+            docker buildx imagetools create -t "$IMAGE:$minor" "$IMAGE:$target"
+          fi

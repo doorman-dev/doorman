@@ -57,6 +57,22 @@ pub struct SharedStorageConfig {
     pub skip_tier_rate_limit: bool,
 }
 
+/// Percent-encode a value for a URI userinfo, path or query component. RFC 3986
+/// unreserved characters pass through, so ordinary credentials are unchanged;
+/// reserved characters such as `@ : / ? # % &` can no longer act as delimiters.
+/// Mongo and Redis clients decode these components before authenticating.
+fn uri_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 impl SharedStorageConfig {
     fn from_env() -> Result<Self, ConfigError> {
         Ok(Self {
@@ -95,7 +111,9 @@ impl SharedStorageConfig {
             return uri.clone();
         }
         let auth = match (&self.mongo_user, &self.mongo_password) {
-            (Some(user), Some(password)) => format!("{user}:{password}@"),
+            (Some(user), Some(password)) => {
+                format!("{}:{}@", uri_component(user), uri_component(password))
+            }
             _ => String::new(),
         };
         let mut options = Vec::new();
@@ -105,14 +123,14 @@ impl SharedStorageConfig {
                 .as_deref()
                 .filter(|value| !value.is_empty())
         {
-            options.push(format!("replicaSet={value}"));
+            options.push(format!("replicaSet={}", uri_component(value)));
         }
         if let Some(value) = self
             .mongo_auth_source
             .as_deref()
             .filter(|value| !value.is_empty())
         {
-            options.push(format!("authSource={value}"));
+            options.push(format!("authSource={}", uri_component(value)));
         }
         let query = if options.is_empty() {
             String::new()
@@ -122,7 +140,7 @@ impl SharedStorageConfig {
         format!(
             "mongodb://{auth}{}/{database}{query}",
             self.mongo_hosts,
-            database = self.mongo_database
+            database = uri_component(&self.mongo_database)
         )
     }
 
@@ -130,7 +148,10 @@ impl SharedStorageConfig {
         match &self.redis_password {
             Some(password) => format!(
                 "redis://:{}@{}:{}/{}",
-                password, self.redis_host, self.redis_port, self.redis_db
+                uri_component(password),
+                self.redis_host,
+                self.redis_port,
+                self.redis_db
             ),
             None => format!(
                 "redis://{}:{}/{}",
@@ -685,6 +706,45 @@ mod tests {
             "mongodb://doorman:secret@mongo-a:27017,mongo-b:27017/doorman?replicaSet=rs0&authSource=admin"
         );
         assert_eq!(storage.redis_url(), "redis://:redis-secret@redis:6380/2");
+    }
+
+    #[test]
+    fn storage_urls_percent_encode_reserved_credential_characters() {
+        let mut storage = SharedStorageConfig {
+            storage_mode: "REDIS".to_owned(),
+            mongo_uri_override: None,
+            mongo_hosts: "mongo-a:27017,mongo-b:27017".to_owned(),
+            mongo_replica_set: Some("rs0".to_owned()),
+            mongo_user: Some("door@man".to_owned()),
+            mongo_password: Some("p@ss:w/rd?#%&".to_owned()),
+            mongo_database: "doorman".to_owned(),
+            mongo_auth_source: Some("admin".to_owned()),
+            redis_host: "redis".to_owned(),
+            redis_port: 6379,
+            redis_db: 0,
+            redis_password: Some("r@d:s/#".to_owned()),
+            jwt_keys_json: None,
+            jwt_secret: Some("jwt".to_owned()),
+            jwt_issuer: "doorman-test".to_owned(),
+            jwt_audience: "doorman-test-api".to_owned(),
+            token_encryption_key: None,
+            trust_x_forwarded_for: false,
+            local_host_ip_bypass: false,
+            local_host_ip_bypass_locked: false,
+            policy_cache_ttl_seconds: 1,
+            skip_tier_rate_limit: false,
+        };
+
+        assert_eq!(
+            storage.mongo_uri(),
+            "mongodb://door%40man:p%40ss%3Aw%2Frd%3F%23%25%26@mongo-a:27017,mongo-b:27017/doorman?replicaSet=rs0&authSource=admin"
+        );
+        assert_eq!(storage.redis_url(), "redis://:r%40d%3As%2F%23@redis:6379/0");
+        let parsed = url::Url::parse(&storage.redis_url()).unwrap();
+        assert_eq!(parsed.host_str(), Some("redis"));
+
+        storage.mongo_uri_override = Some("mongodb://u:p%40@h1,h2/db?tls=true".to_owned());
+        assert_eq!(storage.mongo_uri(), "mongodb://u:p%40@h1,h2/db?tls=true");
     }
 
     #[test]

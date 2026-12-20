@@ -193,7 +193,8 @@ pub fn applicable(
     provider: Option<&str>,
     now: OffsetDateTime,
 ) -> Vec<BudgetSpec> {
-    let tier = crate::policy::tier::user_tier_id(documents, username);
+    let now_seconds = now.unix_timestamp().max(0) as u64;
+    let tier = crate::policy::tier::effective_tier_id(documents, username, now_seconds);
     let mut specs: Vec<BudgetSpec> = documents
         .ai_budgets
         .iter()
@@ -218,7 +219,6 @@ pub fn applicable(
             spec
         })
         .collect();
-    let now_seconds = now.unix_timestamp().max(0) as u64;
     for allowance in crate::policy::tier::ai_monthly_allowances(documents, username, now_seconds) {
         let tier = &allowance.tier_id;
         // Each unit has its own id prefix so two counters can never share a key
@@ -494,6 +494,47 @@ mod tests {
                 .iter()
                 .all(|mine| mine.counter_key(now) != spec.counter_key(now))
         }));
+    }
+
+    #[test]
+    fn scheduled_and_expired_assignments_use_the_default_tier_budgets() {
+        let documents = PolicyDocuments {
+            tiers: vec![
+                json!({"tier_id": "free", "name": "free", "is_default": true, "enabled": true,
+                    "limits": {"ai_monthly_token_allowance": 100}}),
+                json!({"tier_id": "pro", "name": "pro", "enabled": true,
+                    "limits": {"ai_monthly_token_allowance": 900}}),
+            ],
+            tier_assignments: vec![
+                json!({"user_id": "future", "tier_id": "pro",
+                    "effective_from": "2026-11-01T00:00:00Z"}),
+                json!({"user_id": "expired", "tier_id": "pro",
+                    "effective_until": "2026-10-01T00:00:00Z"}),
+                json!({"user_id": "current", "tier_id": "pro"}),
+            ],
+            ai_budgets: vec![
+                json!({"budget_id": "pro-pool", "name": "pro-pool", "scope": "tier", "target": "pro",
+                    "limit_type": "tokens", "limit_value": 5, "period": "month",
+                    "action": "block", "enabled": true}),
+            ],
+            ..Default::default()
+        };
+        let now = datetime!(2026-10-18 12:00 UTC);
+        for user in ["future", "expired"] {
+            let ids: Vec<String> = applicable(&documents, user, &[], None, None, now)
+                .into_iter()
+                .map(|spec| spec.budget_id)
+                .collect();
+            assert_eq!(ids, vec![format!("tier-free-{user}")], "{user}");
+        }
+        let ids: Vec<String> = applicable(&documents, "current", &[], None, None, now)
+            .into_iter()
+            .map(|spec| spec.budget_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["pro-pool".to_owned(), "tier-pro-current".to_owned()]
+        );
     }
 
     #[test]

@@ -103,6 +103,15 @@ pub fn render(runtime: &GatewayRuntime) -> String {
         "doorman_active_requests {}",
         runtime.active_requests.load(Ordering::Relaxed)
     );
+    output.push_str(
+        "# HELP doorman_analytics_writes_dropped_total Analytics bucket writes dropped because the store backlog was full\n\
+         # TYPE doorman_analytics_writes_dropped_total counter\n",
+    );
+    let _ = writeln!(
+        output,
+        "doorman_analytics_writes_dropped_total {}",
+        crate::middleware::activity::dropped_analytics_writes()
+    );
     output.push_str("# HELP doorman_tls_reload_total TLS configuration reload outcomes\n# TYPE doorman_tls_reload_total counter\n");
     let _ = writeln!(
         output,

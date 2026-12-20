@@ -446,7 +446,7 @@ async fn set_revoked(
         {
             return Err(failed(err));
         }
-        crate::oauth::server::revoke_user(Some(storage), username).await;
+        let _ = crate::oauth::server::revoke_user(Some(storage), username).await;
     }
     Ok(())
 }
@@ -665,7 +665,7 @@ pub async fn create_user(
                     .await
                     .map_err(failed)?;
                 crate::ai::cache::forget_user(Some(storage), &username).await;
-                crate::oauth::server::revoke_user(Some(storage), &username).await;
+                let _ = crate::oauth::server::revoke_user(Some(storage), &username).await;
                 username
             }
         };

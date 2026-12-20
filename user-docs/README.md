@@ -1,6 +1,6 @@
-# Doorman API Gateway - Documentation
+# Doorman - Documentation
 
-Welcome to the Doorman API Gateway documentation. This guide will help you set up, configure, secure, and operate your API gateway.
+Doorman is the AI gateway for teams: keys, budgets and spend in one place. It also runs your REST, SOAP, GraphQL and gRPC APIs behind one set of policies. This guide will help you set it up, configure it, secure it and operate it.
 
 ## Documentation Index
 

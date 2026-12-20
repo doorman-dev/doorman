@@ -413,6 +413,97 @@ fn pricing_row(doc: &Value) -> Value {
     )
 }
 
+/// Counter fields a repricing update is conditioned on.
+const REPRICE_VERSION_FIELDS: &[&str] = &[
+    "requests",
+    "errors",
+    "unpriced_requests",
+    "cost_nanos",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+];
+
+enum RepriceDecision {
+    Ignore,
+    PartlyPriced,
+    StillUnpriced,
+    Update {
+        filter: Value,
+        update: Value,
+        unpriced: u64,
+        cost_nanos: u64,
+    },
+}
+
+fn reprice_row(
+    row: &Value,
+    since: &str,
+    table: &crate::ai::pricing::PriceTable,
+) -> RepriceDecision {
+    let number = |field: &str| row.get(field).and_then(Value::as_u64).unwrap_or(0);
+    let unpriced = number("unpriced_requests");
+    let day = row.get("day").and_then(Value::as_str).unwrap_or_default();
+    if unpriced == 0 || day < since {
+        return RepriceDecision::Ignore;
+    }
+    if unpriced < number("requests").saturating_sub(number("errors")) {
+        return RepriceDecision::PartlyPriced;
+    }
+    let at = time::Date::parse(
+        day,
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .map(|date| date.midnight().assume_utc())
+    .unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let usage = AiUsage {
+        input_tokens: number("input_tokens"),
+        output_tokens: number("output_tokens"),
+        cache_read_tokens: number("cache_read_tokens"),
+        cache_write_tokens: number("cache_write_tokens"),
+        ..AiUsage::default()
+    };
+    let provider = row
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let model = row.get("model").and_then(Value::as_str).unwrap_or_default();
+    let mut cost = table.cost(provider, model, &usage, at);
+    if cost.unpriced
+        && let Some(parsed) = crate::ai::adapter::AiProvider::parse(provider)
+    {
+        // Same fallback as live traffic: the base model of a Bedrock profile or ARN.
+        let base = crate::ai::providers::adapter_for(parsed).pricing_model(model);
+        if base != model {
+            cost = table.cost(provider, &base, &usage, at);
+        }
+    }
+    if cost.unpriced {
+        return RepriceDecision::StillUnpriced;
+    }
+    let Some(id) = row.get("_id").cloned() else {
+        return RepriceDecision::Ignore;
+    };
+    let mut filter = serde_json::Map::new();
+    filter.insert("_id".to_owned(), id);
+    for field in REPRICE_VERSION_FIELDS {
+        if let Some(value) = row.get(*field) {
+            filter.insert((*field).to_owned(), value.clone());
+        }
+    }
+    let total = number("cost_nanos").saturating_add(cost.cost_nanos);
+    RepriceDecision::Update {
+        filter: Value::Object(filter),
+        update: json!({
+            "cost_nanos": i64::try_from(total).unwrap_or(i64::MAX),
+            "unpriced_requests": 0,
+        }),
+        unpriced,
+        cost_nanos: cost.cost_nanos,
+    }
+}
+
 /// Re-prices past daily rollups that were recorded with no price, using the
 /// current prices (admin and built-in). Rows that were partly priced are left
 /// alone, because their tokens can't be split. Budget counters are not changed.
@@ -434,71 +525,54 @@ async fn recalculate_pricing(state: &AppState, payload: &Value, request_id: &str
     };
     invalidate_price_table();
     let table = price_table(Some(storage)).await;
-    let number = |row: &Value, field: &str| row.get(field).and_then(Value::as_u64).unwrap_or(0);
     let (mut repriced, mut requests, mut skipped, mut still_unpriced) =
         (0_u64, 0_u64, 0_u64, 0_u64);
     let mut added_nanos = 0_u64;
-    for row in rows {
-        let unpriced = number(&row, "unpriced_requests");
-        let day = row.get("day").and_then(Value::as_str).unwrap_or_default();
-        if unpriced == 0 || day < since.as_str() {
-            continue;
-        }
-        if unpriced < number(&row, "requests").saturating_sub(number(&row, "errors")) {
-            skipped += 1;
-            continue;
-        }
-        let at = time::Date::parse(
-            day,
-            time::macros::format_description!("[year]-[month]-[day]"),
-        )
-        .map(|date| date.midnight().assume_utc())
-        .unwrap_or_else(|_| OffsetDateTime::now_utc());
-        let usage = AiUsage {
-            input_tokens: number(&row, "input_tokens"),
-            output_tokens: number(&row, "output_tokens"),
-            cache_read_tokens: number(&row, "cache_read_tokens"),
-            cache_write_tokens: number(&row, "cache_write_tokens"),
-            ..AiUsage::default()
-        };
-        let provider = row
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let model = row.get("model").and_then(Value::as_str).unwrap_or_default();
-        let mut cost = table.cost(provider, model, &usage, at);
-        if cost.unpriced
-            && let Some(parsed) = crate::ai::adapter::AiProvider::parse(provider)
-        {
-            // Same fallback as live traffic: the base model of a Bedrock profile or ARN.
-            let base = crate::ai::providers::adapter_for(parsed).pricing_model(model);
-            if base != model {
-                cost = table.cost(provider, &base, &usage, at);
+    for mut row in rows {
+        // Live traffic increments these rows while the job runs: each update
+        // applies only to the exact row version it was computed from, and a
+        // changed row is re-read and re-assessed (a few times at most).
+        for _attempt in 0..3 {
+            let outcome = match reprice_row(&row, &since, &table) {
+                RepriceDecision::Ignore => break,
+                RepriceDecision::PartlyPriced => {
+                    skipped += 1;
+                    break;
+                }
+                RepriceDecision::StillUnpriced => {
+                    still_unpriced += 1;
+                    break;
+                }
+                RepriceDecision::Update {
+                    filter,
+                    update,
+                    unpriced,
+                    cost_nanos,
+                } => (filter, update, unpriced, cost_nanos),
+            };
+            let (filter, update, unpriced, cost_nanos) = outcome;
+            match storage.update_one("ai_usage_daily", &filter, &update).await {
+                Ok(Some(_)) => {
+                    repriced += 1;
+                    requests += unpriced;
+                    added_nanos = added_nanos.saturating_add(cost_nanos);
+                    break;
+                }
+                Ok(None) => {
+                    let Some(id) = row.get("_id").cloned() else {
+                        break;
+                    };
+                    match storage
+                        .find_one("ai_usage_daily", &json!({"_id": id}))
+                        .await
+                    {
+                        Ok(Some(fresh)) => row = fresh,
+                        Ok(None) => break,
+                        Err(_) => return unexpected(request_id),
+                    }
+                }
+                Err(_) => return unexpected(request_id),
             }
-        }
-        if cost.unpriced {
-            still_unpriced += 1;
-            continue;
-        }
-        let Some(id) = row.get("_id").cloned() else {
-            continue;
-        };
-        let total = number(&row, "cost_nanos").saturating_add(cost.cost_nanos);
-        let update = json!({
-            "cost_nanos": i64::try_from(total).unwrap_or(i64::MAX),
-            "unpriced_requests": 0,
-        });
-        match storage
-            .update_one("ai_usage_daily", &json!({"_id": id}), &update)
-            .await
-        {
-            Ok(Some(_)) => {
-                repriced += 1;
-                requests += unpriced;
-                added_nanos = added_nanos.saturating_add(cost.cost_nanos);
-            }
-            Ok(None) => {}
-            Err(_) => return unexpected(request_id),
         }
     }
     success(
@@ -745,7 +819,11 @@ async fn people_lookup(state: &AppState) -> HashMap<String, (Option<String>, Opt
         .filter_map(|user| {
             let username = user.get("username").and_then(Value::as_str)?;
             let role = user.get("role").and_then(Value::as_str).map(str::to_owned);
-            let tier = crate::policy::tier::user_tier_id(&documents, username);
+            let tier = crate::policy::tier::effective_tier_id(
+                &documents,
+                username,
+                OffsetDateTime::now_utc().unix_timestamp().max(0) as u64,
+            );
             Some((username.to_owned(), (role, tier)))
         })
         .collect()

@@ -63,14 +63,17 @@ export default function ImportExportPanel() {
     }
   }
 
-  const advanceConflict = async () => {
+  // `resolvedImport` is the payload after this conflict's decision. It is passed
+  // explicitly because a just-scheduled setPendingImport is not visible to this
+  // render's closure, which would otherwise submit the pre-decision object.
+  const advanceConflict = async (resolvedImport: any) => {
     const queue = [...conflictQueue]
     queue.shift()
     if (queue.length === 0) {
       setShowConflictModal(false)
       try {
-        if (pendingImport) {
-          await postJson(`${SERVER_URL}/platform/config/import`, pendingImport)
+        if (resolvedImport) {
+          await postJson(`${SERVER_URL}/platform/config/import`, resolvedImport)
           toast.success('Import completed')
         }
       } catch (e:any) {
@@ -82,6 +85,7 @@ export default function ImportExportPanel() {
       }
       return
     }
+    setPendingImport(resolvedImport)
     setConflictQueue(queue)
     setCurrentConflict(queue[0])
     setShowConflictModal(true)
@@ -128,9 +132,12 @@ export default function ImportExportPanel() {
           onCancel={async () => {
             if (!currentConflict || !pendingImport) { setShowConflictModal(false); return }
             const { api_name, api_version } = currentConflict
-            const next = { ...pendingImport, apis: (pendingImport.apis || []).filter((a:any) => !(a.api_name === api_name && a.api_version === api_version)) }
+            const sameApi = (a:any) => a?.api_name === api_name && a?.api_version === api_version
+            const next: any = { ...pendingImport, apis: (pendingImport.apis || []).filter((a:any) => !sameApi(a)) }
+            // Keeping the system API also keeps its system endpoints.
+            if (Array.isArray(pendingImport.endpoints)) next.endpoints = pendingImport.endpoints.filter((e:any) => !sameApi(e))
             setPendingImport(next)
-            advanceConflict()
+            advanceConflict(next)
           }}
           onConfirm={async () => {
             try {
@@ -140,7 +147,7 @@ export default function ImportExportPanel() {
             } catch (e:any) {
               toast.error(e?.message || 'Failed to delete existing API')
             } finally {
-              advanceConflict()
+              advanceConflict(pendingImport)
             }
           }}
         />

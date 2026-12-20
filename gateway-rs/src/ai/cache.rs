@@ -8,7 +8,7 @@
 //! least-recently-used map in this process.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -269,12 +269,18 @@ struct MemoryEntry {
     reply: CachedReply,
     expires: Instant,
     last_used: u64,
+    /// Tick at insertion; makes the expiry index key unique.
+    inserted: u64,
     size: usize,
 }
 
+/// Byte-bounded LRU. `lru` (by last use) and `expiry` (by deadline) index the
+/// entries so eviction pops victims in order instead of scanning the map.
 #[derive(Default)]
 struct MemoryCache {
     entries: HashMap<String, MemoryEntry>,
+    lru: BTreeMap<u64, String>,
+    expiry: BTreeMap<(Instant, u64), String>,
     bytes: usize,
     tick: u64,
 }
@@ -283,6 +289,8 @@ impl MemoryCache {
     fn remove(&mut self, key: &str) {
         if let Some(entry) = self.entries.remove(key) {
             self.bytes -= entry.size;
+            self.lru.remove(&entry.last_used);
+            self.expiry.remove(&(entry.expires, entry.inserted));
         }
     }
 
@@ -295,8 +303,12 @@ impl MemoryCache {
         self.tick += 1;
         let tick = self.tick;
         let entry = self.entries.get_mut(key)?;
-        entry.last_used = tick;
-        Some(entry.reply.clone())
+        let previous = std::mem::replace(&mut entry.last_used, tick);
+        let reply = entry.reply.clone();
+        if let Some(name) = self.lru.remove(&previous) {
+            self.lru.insert(tick, name);
+        }
+        Some(reply)
     }
 
     fn put(
@@ -313,35 +325,34 @@ impl MemoryCache {
         }
         self.remove(&key);
         if self.bytes + size > max_bytes {
-            let expired: Vec<String> = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.expires <= now)
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in expired {
-                self.remove(&key);
+            while let Some(((expires, _), victim)) = self.expiry.first_key_value() {
+                if *expires > now {
+                    break;
+                }
+                let victim = victim.clone();
+                self.remove(&victim);
             }
         }
         while self.bytes + size > max_bytes {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some((_, oldest)) = self.lru.first_key_value() else {
                 break;
             };
+            let oldest = oldest.clone();
             self.remove(&oldest);
         }
         self.tick += 1;
+        let tick = self.tick;
+        let expires = now + ttl;
         self.bytes += size;
+        self.lru.insert(tick, key.clone());
+        self.expiry.insert((expires, tick), key.clone());
         self.entries.insert(
             key,
             MemoryEntry {
                 reply,
-                expires: now + ttl,
-                last_used: self.tick,
+                expires,
+                last_used: tick,
+                inserted: tick,
                 size,
             },
         );
@@ -669,6 +680,42 @@ mod tests {
         assert!(cache.get("a", now + ttl).is_none(), "expired");
         assert_eq!(cache.purge_prefix("c"), 1);
         assert_eq!(cache.bytes, 0);
+        assert!(cache.lru.is_empty() && cache.expiry.is_empty());
+    }
+
+    #[test]
+    fn memory_cache_evicts_expired_entries_before_live_ones() {
+        let mut cache = MemoryCache::default();
+        let now = Instant::now();
+        let size = reply("aaaa").size();
+        cache.put(
+            "short".into(),
+            reply("aaaa"),
+            Duration::from_secs(1),
+            size * 2,
+            now,
+        );
+        cache.put(
+            "live".into(),
+            reply("bbbb"),
+            Duration::from_secs(60),
+            size * 2,
+            now,
+        );
+        let later = now + Duration::from_secs(5);
+        // "live" is the least recently used, but the expired entry goes first.
+        assert!(cache.get("short", now).is_some());
+        cache.put(
+            "new".into(),
+            reply("cccc"),
+            Duration::from_secs(60),
+            size * 2,
+            later,
+        );
+        assert!(cache.get("live", later).is_some());
+        assert!(cache.get("new", later).is_some());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!((cache.lru.len(), cache.expiry.len()), (2, 2));
     }
 
     #[test]
