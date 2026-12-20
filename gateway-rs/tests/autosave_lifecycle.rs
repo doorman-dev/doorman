@@ -256,7 +256,13 @@ async fn autosave_cadence_updates_disable_and_failure_recovery() {
     let restored = SharedStorage::connect(&config.shared_storage)
         .await
         .unwrap();
-    snapshot::restore(&restored, scheduled.last().unwrap().0.to_str())
+    // Same-second dumps get a numeric suffix (`-1.bin`) that sorts before the
+    // original name, so pick the dump that is new rather than the last by name.
+    let (scheduled_path, _) = scheduled
+        .iter()
+        .find(|dump| !initial.contains(dump))
+        .expect("the scheduled dump must add a new snapshot");
+    snapshot::restore(&restored, scheduled_path.to_str())
         .await
         .unwrap();
     assert!(
